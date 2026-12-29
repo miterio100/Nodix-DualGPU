@@ -184,6 +184,8 @@ struct FgSlot {
     bool hud_on = false;
 };
 static struct FgState {
+    NVSDK_NGX_Parameter *capabilities = nullptr;
+    decltype(NVNGXProxy::D3D12_DestroyParametersRaw()) freeCapabilities = nullptr;
     HMODULE module = nullptr;
     bool initialized = false;
     NrCreateFn create = nullptr;
@@ -584,6 +586,9 @@ static void ShutdownFg()
 {
     CloseFgResources();
     if (g_fg.params) { NVSDK_NGX_D3D12_DestroyParameters(g_fg.params); g_fg.params = nullptr; }
+    if (g_fg.capabilities && g_fg.freeCapabilities) g_fg.freeCapabilities(g_fg.capabilities);
+    g_fg.capabilities = nullptr;
+    g_fg.freeCapabilities = nullptr;
     g_fg.initialized = false;
     g_fg.motion = nullptr;
 }
@@ -1649,6 +1654,48 @@ static NVSDK_NGX_Result FgInitSafe(NrInitFn init, const wchar_t *cache, NVSDK_NG
     __try { return init(0x1000000ULL, cache, lfCore.device, NVSDK_NGX_Version_API, params); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return NVSDK_NGX_Result_Fail; }
 }
+// The snippet Init_Ext consumes driver capabilities. Keep those alive independently
+// of the per-frame block (which is reset before each create and evaluation).
+static bool FgPlatformFallback(NrInitFn init, const wchar_t *cache)
+{
+    if (!lfCore.ngx_ready || !lfCore.device) return false;
+    const auto luid = lfCore.device->GetAdapterLuid();
+    const auto caps = NVNGXProxy::D3D12_GetCapabilityParameters();
+    const auto destroy = NVNGXProxy::D3D12_DestroyParametersRaw();
+    if (caps && destroy)
+    {
+        NVSDK_NGX_Parameter *block = nullptr;
+        const auto query = caps(&block);
+        Trace("[DualGPU] DLSS-G capabilities LUID=%08X result=%08X", (unsigned)luid.LowPart, (unsigned)query);
+        if (query == NVSDK_NGX_Result_Success && block)
+        {
+            const auto retry = FgInitSafe(init, cache, block);
+            Trace("[DualGPU] DLSS-G Init_Ext with capabilities result=%08X", (unsigned)retry);
+            if (retry == NVSDK_NGX_Result_Success)
+            {
+                g_fg.capabilities = block;
+                g_fg.freeCapabilities = destroy;
+                return true;
+            }
+            destroy(block);
+            if ((unsigned)retry != 0xBAD00002u) return false;
+        }
+    }
+    // The real driver core was initialized by NgxStart on the neural device.
+    // Do not dispatch through the game's proxy or reuse NR's feature handle.
+    // Keep create/evaluate/release on the same backend through resize and shutdown.
+    g_fg.create = [](ID3D12GraphicsCommandList *cmd, NVSDK_NGX_Feature type,
+                     const NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **out) {
+        return sm_real_ngx::Create(cmd, type, const_cast<NVSDK_NGX_Parameter *>(p), out);
+    };
+    g_fg_evaluate = [](ID3D12GraphicsCommandList *cmd, const NVSDK_NGX_Handle *handle,
+                       const NVSDK_NGX_Parameter *p, PFN_NVSDK_NGX_ProgressCallback cb) {
+        return sm_real_ngx::Evaluate(cmd, handle, const_cast<NVSDK_NGX_Parameter *>(p), cb);
+    };
+    g_fg.release = &sm_real_ngx::Release;
+    Trace("[DualGPU] DLSS-G trying driver NGX core LUID=%08X", (unsigned)luid.LowPart);
+    return true;
+}
 static NVSDK_NGX_Result FgCreateSafe(ID3D12GraphicsCommandList *list, NVSDK_NGX_Parameter *params, NVSDK_NGX_Handle **out)
 {
     __try { return g_fg.create(list, NVSDK_NGX_Feature_FrameGeneration, params, out); }
@@ -1830,7 +1877,15 @@ static bool EnsureFg(Pipeline &v, DXGI_FORMAT format)
         }
         const auto result = FgInitSafe(init, cache, g_fg.params);
         Trace("[dlssg] Init_Ext -> 0x%08X", result);
-        if (NVSDK_NGX_FAILED(result)) { Trace("[dlssg] unavailable: runtime initialization 0x%08X", result); return false; }
+        if (NVSDK_NGX_FAILED(result))
+        {
+            if ((unsigned)result != 0xBAD00002u || !Config::Instance()->DualGpu5080.value_or_default() ||
+                fg_sm != 120 || !FgPlatformFallback(init, cache))
+            {
+                Trace("[dlssg] unavailable: runtime initialization 0x%08X", result);
+                return false;
+            }
+        }
         g_fg.initialized = true;
     }
     if (NgxSelected())
@@ -1845,6 +1900,8 @@ static bool EnsureFg(Pipeline &v, DXGI_FORMAT format)
         p->Set(NVSDK_NGX_DLSSG_Parameter_DynamicResolution, 0u);
         if (!CmdOpen()) return false;
         const auto result = FgCreateSafe(lfCore.cmd, p, &g_fg.feature);
+        Trace("[DualGPU] DLSS-G CreateFeature LUID=%08X result=%08X handle=%d",
+              (unsigned)lfCore.device->GetAdapterLuid().LowPart, (unsigned)result, g_fg.feature != nullptr);
         if (!FgAwait(lfCore.timeline, CmdSubmit(), 30000) || NVSDK_NGX_FAILED(result) || !g_fg.feature)
         { Trace("[dlssg] unavailable: CreateFeature 0x%08X (adapter/driver/runtime support)", result); return false; }
     }
@@ -2928,7 +2985,7 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
         lfCore.cmd->ResourceBarrier(1, &out_pre);
         const auto result = NGX_D3D12_EVALUATE_DLSSG(lfCore.cmd, g_fg.feature, p, &ep, &opt);
         static unsigned dualFgChecks = 0;
-        if ((dualFgChecks++ % 300) == 0)
+        if ((dualFgChecks++ % 300) == 0 || NVSDK_NGX_FAILED(result))
             Trace("[DualGPU] DLSS-G EvaluateFeature LUID=%08X result=%08X", (unsigned)lfCore.device->GetAdapterLuid().LowPart, (unsigned)result);
         auto disable_pre = Barrier(g_fg.disable.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         lfCore.cmd->ResourceBarrier(1, &disable_pre);
