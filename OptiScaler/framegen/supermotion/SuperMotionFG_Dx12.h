@@ -38,6 +38,13 @@ class SuperMotionFG_Dx12 : public virtual IFGFeature_Dx12
     ID3D12RootSignature* _depthRoot = nullptr;
     ID3D12PipelineState* _depthPso = nullptr;
     ID3D12DescriptorHeap* _depthHeap = nullptr;
+    struct DepthClock {
+        Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
+        Microsoft::WRL::ComPtr<ID3D12Resource> ticks;
+    } _depthClock[kTakeRing];
+    UINT64 _depthRate = 0;
+    double _depthSum = 0;
+    unsigned _depthSamples = 0;
     bool _depthFailed = false;
     ID3D12Resource* TakeDepth(ID3D12GraphicsCommandList* list, int slot, ID3D12Resource* source, D3D12_RESOURCE_STATES state,
                               UINT width, UINT height);

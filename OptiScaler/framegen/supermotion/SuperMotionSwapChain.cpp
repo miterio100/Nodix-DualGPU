@@ -4307,10 +4307,19 @@ static bool TakeBridgeColor(ID3D12Device* device)
     return true;
 }
 
+void SuperMotionSwapChain::PlanRelayCapture(SuperMotionNativeFrameData& data, ID3D12CommandQueue* queue)
+{
+    if (_relay && queue == _gameQueue && _engineReady)
+        _relay->plan(data);
+}
+
 void SuperMotionSwapChain::SetNativeFrameData(const SuperMotionNativeFrameData& data)
 {
     std::lock_guard<std::mutex> lock(_nativeDataMutex);
     _nativeData = data;
+    // Pin borrowed textures until transfer takes ownership in its retired slot.
+    _relayVelocity = data.relayMotion || data.relayBatch ? data.velocity : nullptr;
+    _relayDepth = data.relayDepth || data.relayBatch ? data.depth : nullptr;
 }
 
 HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT Flags)
@@ -4319,10 +4328,13 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         return _real->Present(0, DXGI_PRESENT_TEST);
 
     SuperMotionFG_Dx12::SyncOptionsFromConfig();
+    Microsoft::WRL::ComPtr<ID3D12Resource> borrowedVelocity, borrowedDepth;
 
     {
         std::lock_guard<std::mutex> lock(_nativeDataMutex);
         g_opti_frame = _nativeData;
+        borrowedVelocity.Swap(_relayVelocity);
+        borrowedDepth.Swap(_relayDepth);
         g_opti_raw_velocity = nullptr;   // (this frame's own: OptiGameVerify sets it again)
         _nativeData.valid = false;
     }

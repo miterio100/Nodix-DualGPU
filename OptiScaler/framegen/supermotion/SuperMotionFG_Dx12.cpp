@@ -100,12 +100,14 @@ void SuperMotionFG_Dx12::ReleaseTaken()
             DeferredRelease::Release(_taken[s][t]);
         DeferredRelease::Release(_takeAlloc[s]);
         _takeDone[s] = 0;
+        _depthClock[s] = {};
     }
     DeferredRelease::Release(_takeList);
     DeferredRelease::Release(_takeFence);
     DeferredRelease::Release(_depthPso);
     DeferredRelease::Release(_depthRoot);
     DeferredRelease::Release(_depthHeap);
+    _depthRate = 0; _depthSum = 0; _depthSamples = 0;
     _depthFailed = false;
     if (_takeEvent != nullptr)
     {
@@ -266,6 +268,41 @@ void main(uint3 id : SV_DispatchThreadID)
     ud.Format = DXGI_FORMAT_R32_FLOAT;
     _device->CreateUnorderedAccessView(into, nullptr, &ud, cpu);
 
+    // TakeDepth runs after the previous _takeDone[slot] fence retired.
+    static const bool measureDepth = [] {
+        char v[2]{};
+        return GetEnvironmentVariableA("NODIX_4090_TIMING",v,sizeof(v))==1 && v[0]=='1';
+    }();
+    auto& probe=_depthClock[slot];
+    if (measureDepth && Config::Instance()->DualGpu5080.value_or_default()) {
+        if (!_depthRate) _gameCommandQueue->GetTimestampFrequency(&_depthRate);
+        if (!probe.queries && _depthRate) {
+            D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2,0};
+            D3D12_HEAP_PROPERTIES hp{}; hp.Type=D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC buf{};
+            buf.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; buf.Width=16;
+            buf.Height=buf.DepthOrArraySize=buf.MipLevels=buf.SampleDesc.Count=1;
+            buf.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(_device->CreateQueryHeap(&q,IID_PPV_ARGS(&probe.queries))) ||
+                FAILED(_device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&buf,
+                    D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&probe.ticks)))) probe={};
+        } else if (probe.queries) {
+            D3D12_RANGE rr{0,16}, none{};
+            void* p=nullptr;
+            if (SUCCEEDED(probe.ticks->Map(0,&rr,&p))) {
+                auto t=static_cast<const UINT64*>(p);
+                if (t[1]>=t[0]) {
+                    _depthSum+=1000.0*double(t[1]-t[0])/_depthRate;
+                    if (++_depthSamples==120) {
+                        LOG_INFO("[DualGPU] 4090 legacy depth GPU avg {} ms",_depthSum/_depthSamples);
+                        _depthSamples=0; _depthSum=0;
+                    }
+                }
+                probe.ticks->Unmap(0,&none);
+            }
+        }
+    }
+    if (probe.queries) list->EndQuery(probe.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
     const D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (state != readState)
         ResourceBarrier(list, source, state, readState);
@@ -283,6 +320,10 @@ void main(uint3 id : SV_DispatchThreadID)
     ResourceBarrier(list, into, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, readState);
     if (state != readState)
         ResourceBarrier(list, source, readState, state);
+    if (probe.queries) {
+        list->EndQuery(probe.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+        list->ResolveQueryData(probe.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,probe.ticks.Get(),0);
+    }
     return into;
 }
 
@@ -656,9 +697,16 @@ bool SuperMotionFG_Dx12::Present()
             }
         }
 
+        if (!_uiCommandListResetted[fIndex] && !_scCommandListResetted[fIndex] &&
+            !nativeData.hudless && !nativeData.ui && nativeData.velocity && nativeData.depth)
+            _proxy->PlanRelayCapture(nativeData, _gameCommandQueue);
+        if (nativeData.relayMotion || nativeData.relayBatch) _lastVelSlot = -1;
+        if (nativeData.relayDepth || nativeData.relayBatch) _lastDepthSlot = -1;
+
         // The game's own textures copied now, on the game's queue, before anything of its next frame (which clears
         // them): what the engine reads after this Present is this frame's.
-        if (_gameCommandQueue != nullptr && _device != nullptr &&
+        if (!nativeData.relayBatch && !(nativeData.relayMotion && nativeData.relayDepth) &&
+            _gameCommandQueue != nullptr && _device != nullptr &&
             (gameOwn[0] || gameOwn[1] || gameOwn[2] || gameOwn[3] || nativeData.depth != nullptr || nativeData.velocity != nullptr))
         {
             if (_takeList == nullptr)
@@ -680,7 +728,7 @@ bool SuperMotionFG_Dx12::Present()
             {
                 // (r109: always - also where OptiScaler holds a copy of its own - so that the frame BEFORE's vectors are
                 // still there for the next pair, as the depth below: SMFG moves what only that frame shows by them.)
-                if (nativeData.velocity != nullptr)
+                if (!nativeData.relayMotion && nativeData.velocity != nullptr)
                 {
                     if (auto* t = TakeAtPresent(_takeList, slot, 0, nativeData.velocity, nativeData.velocityState, false))
                     {
@@ -699,7 +747,7 @@ bool SuperMotionFG_Dx12::Present()
                 // the frame BEFORE's depth is still there for the next pair. (Taken only when it was the game's own
                 // texture, it never was in Cyberpunk: the generator had no depth of the frame before, could not tell
                 // that a weapon or a car had stood in front of a place there, and mixed it in - drawn twice.)
-                if (nativeData.depth != nullptr)
+                if (!nativeData.relayDepth && nativeData.depth != nullptr)
                 {
                     const auto dd = nativeData.depth->GetDesc();
                     if (auto* t = TakeDepth(_takeList, slot, nativeData.depth, nativeData.depthState, static_cast<UINT>(dd.Width), dd.Height))

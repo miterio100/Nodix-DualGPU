@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [ValidateSet("Base","Split","Luma","Copy","P95","Adaptive","All")]
     [string[]]$Profile = @("Copy"),
+    [ValidateSet("Control","Motion","Depth","Batch","Layout","Timing","Combined")]
+    [string[]]$Producer,
     [switch]$TripleNR,
     [switch]$TripleFG,
     [string]$GameArguments = ""
@@ -16,6 +18,13 @@ if ($Profile.Count -gt 1 -and ($Profile -contains "Base" -or $Profile -contains 
 if (($TripleNR -or $TripleFG) -and $Profile -notcontains "All" -and $Profile -notcontains "Copy") {
     throw "Use Copy or All for the triple buffering profiles."
 }
+if ($Producer) {
+    if ($Profile.Count -ne 1 -or $Profile[0] -ne "Copy" -or $TripleNR) { throw "Producer requires Copy and double NR." }
+    if ($Producer.Count -gt 1 -and ($Producer -contains "Control" -or $Producer -contains "Combined")) {
+        throw "Use Control or Combined alone."
+    }
+    $TripleFG = $true
+}
 $start = New-Object System.Diagnostics.ProcessStartInfo
 $start.FileName = $file.FullName
 $start.WorkingDirectory = $file.DirectoryName
@@ -26,6 +35,12 @@ $fixed = @{ NODIX_ALLOCATOR_RING=8; NODIX_BATCH_LUMA=1; NODIX_ASYNC_LUMA=1
     NODIX_ASYNC_NR=1; NODIX_ASYNC_FG=1; SM_SERIAL=0; SM_PRESENT_CLEAR=0; LF_PHASE=1; SM_DIAG=1 }
 $flags = @{ Split="NODIX_SPLIT_FENCES"; Luma="NODIX_TRIPLE_LUMA"; Copy="NODIX_COPY_QUEUE"
     P95="NODIX_PACE_P95"; Adaptive="NODIX_ADAPTIVE_PRESENT" }
+$producerFlags = @{ Motion="NODIX_DIRECT_MV"; Depth="NODIX_PACK_DEPTH"; Batch="NODIX_BATCH_CAPTURE"
+    Layout="NODIX_LAYOUT_CACHE"; Timing="NODIX_4090_TIMING" }
+foreach ($key in $producerFlags.Keys) {
+    $active = $Producer -contains "Combined" -or $Producer -contains $key
+    $start.EnvironmentVariables[$producerFlags[$key]] = if ($active) { "1" } else { "0" }
+}
 foreach ($key in $fixed.Keys) { $start.EnvironmentVariables[$key] = [string]$fixed[$key] }
 foreach ($key in $flags.Keys) {
     $active = $Profile -contains "All" -or $Profile -contains $key

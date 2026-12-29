@@ -470,6 +470,20 @@ std::optional<double> IFeature_Dx12::ReadUpscalerTime(void* commandQueueVoid)
     ID3D12CommandQueue* commandQueue = (ID3D12CommandQueue*) commandQueueVoid;
 
     lastUpscalerTime = UpscalerTime->ReadGpuTime(commandQueue);
+    static const bool report4090 = [] {
+        char flag[2]{};
+        return GetEnvironmentVariableA("NODIX_4090_TIMING",flag,sizeof(flag))==1 && flag[0]=='1';
+    }();
+    if (report4090 && lastUpscalerTime && Config::Instance()->DualGpu5080.value_or_default())
+    {
+        static thread_local double totalMs=0;
+        static thread_local unsigned validSamples=0;
+        totalMs+=*lastUpscalerTime;
+        if (++validSamples==120) {
+            LOG_INFO("[DualGPU] 4090 {} GPU avg {} ms (120 samples)",ShortName(),totalMs/validSamples);
+            totalMs=0; validSamples=0;
+        }
+    }
     lastRcasTime = RCAS->ReadGpuTime(commandQueue);
     lastOutputScalingTime = OutputScaler->ReadGpuTime(commandQueue);
 

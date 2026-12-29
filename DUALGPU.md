@@ -175,3 +175,29 @@ prevNR/prevFG and pre-capture latency. The historical double buffered
 counters include all async frames. The new counters count the triple subset.
 Resets or unsupported paths drain pending work. A failed third allocation
 falls back to double buffering. Confirm COPY actually initialized in the log.
+
+## RTX 4090 producer profiles
+
+Use Test-DualGPU.ps1 -Executable $game -Producer Control (or Motion, Depth,
+Batch, Layout, Timing, Combined). Supply -GameArguments as needed. Producer
+holds COPY on, triple FG, double NR, eight allocators and batched async luma.
+Use a comma-separated subset such as Motion,Depth,Timing to mix switches.
+Combined enables all five. Control disables all five. No permanent changes.
+
+- NODIX_DIRECT_MV avoids the early motion copy and preserves receiver history.
+- NODIX_PACK_DEPTH writes FP32 directly at the row pitch and offset in the
+  local export buffer. The COPY queue only reads that private snapshot.
+- NODIX_BATCH_CAPTURE groups native capture and packing in one DIRECT list.
+  Without the direct flags it retains intermediate textures for comparison.
+- NODIX_LAYOUT_CACHE reuses verified footprints across frames on both devices.
+- NODIX_4090_TIMING reports timestamps in OptiScaler.log. The interval between
+  send lists includes game rendering, RR, any earlier capture and queue idle
+  time. It is not pure render time. RR uses existing upscaler queries when
+  available. Depth runs either before or inside send. COPY uses its own clock
+  where supported. Do not add overlapping intervals.
+
+Check producer frame logs for actual paths. Direct capture requires the same
+game queue, supported single-sample textures, no HUDless/UI lanes and no
+outstanding UI or SC submission. Packed depth targets Darner format 19.
+Other layouts retain the original capture path. Verify motion, resets,
+depth, image quality, and timing with identical scenes before adopting.

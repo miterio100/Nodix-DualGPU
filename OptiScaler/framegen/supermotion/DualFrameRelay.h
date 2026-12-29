@@ -44,9 +44,13 @@ class DualFrameRelay
     {
         Ptr<Texture> motion;
         Ptr<ID3D12DescriptorHeap> views;
-        Commands send, receive, copy;
+        Commands send, receive, copy, convert;
+        Ptr<Texture> zTemp, mvTemp;
+        Ptr<ID3D12DescriptorHeap> zViews;
         Ptr<Texture> packed, ticks;
-        Ptr<ID3D12QueryHeap> queries;
+        Ptr<ID3D12QueryHeap> queries, copyQueries;
+        Ptr<Texture> copyTicks;
+        bool hadConversion=false;
         Ptr<ID3D12Heap> heaps[2];
         Ptr<Texture> buffer[2], local[Channels], source[Channels];
         UINT64 capacity = 0, mark = 0;
@@ -58,7 +62,9 @@ class DualFrameRelay
     Ptr<ID3D12Fence> packedReady, rendered;
     UINT64 frequency = 0;
     unsigned samples = 0;
-    double packMs = 0;
+    double packMs = 0, depthMs=0, renderGap=0, exportMs=0;
+    UINT64 previousEnd=0, copyRate=0;
+    unsigned depthN=0, gapN=0, copyN=0;
     bool asyncCopy = false;
     // Read only after the receiver retired this slot. No CPU query wait.
     bool prepareTiming(Slot& s, ID3D12CommandQueue* producer)
@@ -67,31 +73,156 @@ class DualFrameRelay
         if (!frequency && RELAY_FAILED(producer->GetTimestampFrequency(&frequency))) return false;
         if (!s.queries) {
             D3D12_QUERY_HEAP_DESC q{};
-            q.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP; q.Count=2;
+            q.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP; q.Count=3;
             D3D12_HEAP_PROPERTIES h{}; h.Type=D3D12_HEAP_TYPE_READBACK;
             D3D12_RESOURCE_DESC d{};
-            d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; d.Width=16;
+            d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; d.Width=24;
             d.Height=d.DepthOrArraySize=d.MipLevels=d.SampleDesc.Count=1;
             d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (copyRate) {
+                auto cq=q; cq.Count=2; cq.Type=D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP;
+                if (FAILED(game->CreateQueryHeap(&cq,IID_PPV_ARGS(&s.copyQueries))) ||
+                    FAILED(game->CreateCommittedResource(&h,D3D12_HEAP_FLAG_NONE,&d,
+                        D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&s.copyTicks)))) {
+                    s.copyQueries.Reset(); s.copyTicks.Reset();
+                    LOG_WARN("[DualGPU] COPY timing unavailable");
+                }
+            }
             return RELAY_OK(game->CreateQueryHeap(&q,IID_PPV_ARGS(&s.queries))) &&
                 RELAY_OK(game->CreateCommittedResource(&h,D3D12_HEAP_FLAG_NONE,&d,
                     D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&s.ticks)));
         }
         void* p=nullptr;
-        D3D12_RANGE read{0,16}, none{};
+        D3D12_RANGE read{0,24}, none{};
         if (RELAY_FAILED(s.ticks->Map(0,&read,&p))) return false;
         const auto* t=static_cast<const UINT64*>(p);
         if (frequency && t[1]>=t[0]) {
             packMs+=1000.0*double(t[1]-t[0])/double(frequency);
+            if (previousEnd && t[0]>=previousEnd) {
+                renderGap+=1000.0*double(t[0]-previousEnd)/frequency;
+                ++gapN;
+            }
+            previousEnd=t[1];
+            if (s.hadConversion && t[2]>=t[0] && t[2]<=t[1]) {
+                depthMs+=1000.0*double(t[2]-t[0])/frequency;
+                ++depthN;
+            }
             ++samples;
         }
         s.ticks->Unmap(0,&none);
+        if (s.copyQueries && SUCCEEDED(s.copyTicks->Map(0,&read,&p))) {
+            const auto* stamps=static_cast<const UINT64*>(p);
+            if (stamps[1]>=stamps[0]) {
+                exportMs+=1000.0*double(stamps[1]-stamps[0])/copyRate;
+                ++copyN;
+            }
+            s.copyTicks->Unmap(0,&none);
+        }
         if (samples>=120) {
+            if (timing) LOG_INFO("[DualGPU] 4090 ms between sends (render incl RR + idle)={} send={} depth inside send={} n={} COPY={} n={} (-1 unavailable)",
+                gapN?renderGap/gapN:-1.0,packMs/samples,depthN?depthMs/depthN:-1.0,depthN,copyN?exportMs/copyN:-1.0,copyN);
+            renderGap=depthMs=exportMs=0; gapN=depthN=copyN=0;
             LOG_INFO("[DualGPU] direct send GPU avg {} ms (local packing only when COPY enabled), COPY={}",packMs/samples,asyncCopy);
             samples=0; packMs=0;
         }
         return true;
     }
+    bool directMV=false, directZ=false, batch=false, cache=false, timing=false;
+    Ptr<ID3D12RootSignature> zRoot;
+    Ptr<ID3D12PipelineState> zPipe;
+    bool setupZ()
+    {
+        static const char shader[]=R"(
+Texture2D<float> src : register(t0);
+#ifdef PACKED
+RWByteAddressBuffer dst : register(u0);
+#else
+RWTexture2D<float> dst : register(u0);
+#endif
+cbuffer Layout : register(b0) { uint width,height,offsetBytes,pitch; };
+[numthreads(8,8,1)]
+void main(uint3 p:SV_DispatchThreadID) {
+    if(p.x>=width || p.y>=height) return;
+    float z=src.Load(int3(p.xy,0));
+#ifdef PACKED
+    dst.Store(offsetBytes+p.y*pitch+p.x*4,asuint(z));
+#else
+    dst[p.xy]=z;
+#endif
+})";
+        D3D_SHADER_MACRO macros[]={{"PACKED","1"},{nullptr,nullptr}};
+        D3D12_DESCRIPTOR_RANGE ranges[2]={{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,0,0},
+                                          {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,1}};
+        D3D12_ROOT_PARAMETER args[2]{};
+        args[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        args[0].DescriptorTable={2,ranges};
+        args[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        args[1].Constants={0,0,4};
+        D3D12_ROOT_SIGNATURE_DESC desc{2,args,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        Ptr<ID3DBlob> sig,code;
+        if (FAILED(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&sig,nullptr)) ||
+            FAILED(game->CreateRootSignature(0,sig->GetBufferPointer(),sig->GetBufferSize(),IID_PPV_ARGS(&zRoot))) ||
+            FAILED(D3DCompile(shader,sizeof(shader)-1,"relay-depth",directZ?macros:nullptr,nullptr,"main","cs_5_0",0,0,&code,nullptr))) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+        d.pRootSignature=zRoot.Get(); d.CS={code->GetBufferPointer(),code->GetBufferSize()};
+        return SUCCEEDED(game->CreateComputePipelineState(&d,IID_PPV_ARGS(&zPipe)));
+    }
+    bool scratch(Ptr<Texture>& dst,D3D12_RESOURCE_DESC desc,bool uav)
+    {
+        if (dst) {
+            const auto old=dst->GetDesc();
+            if (old.Width==desc.Width && old.Height==desc.Height && old.Format==desc.Format) return true;
+        }
+        dst.Reset();
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+        desc.Flags=uav?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:D3D12_RESOURCE_FLAG_NONE;
+        desc.Alignment=0; desc.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        return RELAY_OK(game->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&desc,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,nullptr,IID_PPV_ARGS(&dst)));
+    }
+    bool depth(Slot& s,ID3D12GraphicsCommandList* cmd,D3D12_RESOURCE_STATES state,
+               const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,2,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+        if (!s.zViews && RELAY_FAILED(game->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&s.zViews)))) return false;
+        auto* src=s.source[2].Get();
+        auto cpu=s.zViews->GetCPUDescriptorHandleForHeapStart();
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format=DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels=1;
+        game->CreateShaderResourceView(src,&srv,cpu);
+        cpu.ptr+=game->GetDescriptorHandleIncrementSize(hd.Type);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        if (directZ) {
+            u.ViewDimension=D3D12_UAV_DIMENSION_BUFFER; u.Format=DXGI_FORMAT_R32_TYPELESS;
+            u.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
+            u.Buffer.NumElements=UINT(s.capacity/4);
+        } else {
+            if (!scratch(s.zTemp,s.local[2]->GetDesc(),true)) return false;
+            u.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D; u.Format=DXGI_FORMAT_R32_FLOAT;
+        }
+        auto* dst=directZ?s.packed.Get():s.zTemp.Get();
+        game->CreateUnorderedAccessView(dst,nullptr,&u,cpu);
+        const auto rest=directZ?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_COPY_SOURCE;
+        transition(cmd,src,state,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        transition(cmd,dst,rest,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ID3D12DescriptorHeap* heaps[]={s.zViews.Get()};
+        cmd->SetDescriptorHeaps(1,heaps);
+        cmd->SetComputeRootSignature(zRoot.Get()); cmd->SetPipelineState(zPipe.Get());
+        cmd->SetComputeRootDescriptorTable(0,s.zViews->GetGPUDescriptorHandleForHeapStart());
+        const UINT sizes[]={fp.Footprint.Width,fp.Footprint.Height,UINT(fp.Offset),fp.Footprint.RowPitch};
+        cmd->SetComputeRoot32BitConstants(1,4,sizes,0);
+        cmd->Dispatch((sizes[0]+7)/8,(sizes[1]+7)/8,1);
+        transition(cmd,dst,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,rest);
+        transition(cmd,src,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,state);
+        return true;
+    }
+    struct LayoutEntry {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT64 bytes=0;
+    } layouts[Channels];
     bool broken = false;
     bool hadDepth = false, hadVelocity = false;
     template<typename T> bool share(T* obj, Ptr<T>& other)
@@ -123,7 +254,7 @@ class DualFrameRelay
                                                               nullptr,IID_PPV_ARGS(&s.buffer[i])))) return false;
         if (asyncCopy) {
             D3D12_HEAP_PROPERTIES hp{}; hp.Type=D3D12_HEAP_TYPE_DEFAULT;
-            d.Flags=D3D12_RESOURCE_FLAG_NONE;
+            d.Flags=directZ?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:D3D12_RESOURCE_FLAG_NONE;
             if (RELAY_FAILED(game->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,
                 D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&s.packed)))) return false;
         }
@@ -261,7 +392,10 @@ public:
     bool init(ID3D12Device* src, ID3D12Device* dst)
     {
         game=src; neural=dst;
-        if (enabled("NODIX_SPLIT_FENCES") &&
+        timing=enabled("NODIX_4090_TIMING");
+        cache=enabled("NODIX_LAYOUT_CACHE");
+        directMV=enabled("NODIX_DIRECT_MV");
+        if ((timing || enabled("NODIX_SPLIT_FENCES")) &&
             RELAY_FAILED(src->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&rendered)))) return false;
         // COPY is the dual-GPU default. Explicit 0 keeps the direct control path.
         char copyFlag[2]{};
@@ -272,11 +406,37 @@ public:
                 SUCCEEDED(src->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&packedReady)));
             if (!asyncCopy) LOG_WARN("[DualGPU] COPY unavailable, using direct queue");
         }
+        if (asyncCopy && timing) {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS3 opt{};
+            if (SUCCEEDED(src->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3,&opt,sizeof(opt))) &&
+                opt.CopyQueueTimestampQueriesSupported && FAILED(copier->GetTimestampFrequency(&copyRate))) copyRate=0;
+            if (!copyRate) LOG_WARN("[DualGPU] No COPY timestamps supported");
+        }
+        directZ=asyncCopy && enabled("NODIX_PACK_DEPTH");
+        batch=asyncCopy && enabled("NODIX_BATCH_CAPTURE");
+        if ((directZ || batch) && !setupZ()) {
+            LOG_WARN("[DualGPU] Depth pipeline unavailable, restoring legacy capture");
+            directZ=batch=false;
+        }
         LOG_INFO("[DualGPU] split={} copy={} tripleLuma={} P95={} adaptive={}",rendered.Get()!=nullptr,
             asyncCopy,enabled("NODIX_TRIPLE_LUMA"),enabled("NODIX_PACE_P95"),enabled("NODIX_ADAPTIVE_PRESENT"));
         return RELAY_OK(src->CreateFence(0,D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
                                          IID_PPV_ARGS(&ready))) && share(ready.Get(),opened) &&
             RELAY_OK(dst->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&consumed)));
+    }
+    void plan(SuperMotionNativeFrameData& data) const
+    {
+        if (!asyncCopy || !(directMV || directZ || batch)) return;
+        const auto v=data.velocity->GetDesc(), d=data.depth->GetDesc();
+        if (v.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || v.SampleDesc.Count!=1 ||
+            v.DepthOrArraySize!=1 || v.MipLevels!=1 ||
+            (v.Format!=DXGI_FORMAT_R16G16_FLOAT && v.Format!=DXGI_FORMAT_R32G32_FLOAT)) return;
+        data.relayMotion=directMV;
+        if (d.Format!=DXGI_FORMAT_R32G8X24_TYPELESS || d.SampleDesc.Count!=1 ||
+            d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.MipLevels!=1 ||
+            d.DepthOrArraySize!=1 || (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return;
+        data.relayDepth=directZ;
+        data.relayBatch=batch;
     }
     bool drainCopy() { return drain(copier.Get(),lastError); }
     bool renderPending() const { return rendered && seq>1 && rendered->GetCompletedValue()<seq-1; }
@@ -284,6 +444,7 @@ public:
     bool splitActive() const { return rendered.Get()!=nullptr; }
     void reset()
     {
+        previousEnd=0;
         for (auto& slot : slots) slot = Slot{};
         nrMotion=nullptr;
         hadDepth=hadVelocity=false;
@@ -300,6 +461,7 @@ public:
         // waits only on ring exhaustion. Local textures remain queue-ordered.
         if (!complete(consumed.Get(),s.mark,lastError)) return false;
         if (!data.valid) data={};
+        const bool convertZ=data.relayDepth || data.relayBatch;
         Texture* input[Channels]={color,data.velocity,data.depth,data.hudless,data.ui};
         D3D12_RESOURCE_STATES states[Channels]={D3D12_RESOURCE_STATE_PRESENT,data.velocityState,data.depthState,
                                                data.hudlessState,data.uiState};
@@ -310,6 +472,7 @@ public:
             s.source[i]=input[i];
             if (!input[i]) continue;
             auto d=input[i]->GetDesc();
+            if (i==2 && convertZ) { d.Format=DXGI_FORMAT_R32_FLOAT; d.Flags=D3D12_RESOURCE_FLAG_NONE; }
             if (d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count!=1 ||
                 d.DepthOrArraySize!=1 || (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
                 LOG_ERROR("[DualGPU] Unsupported texture lane {} format {}", i, (UINT)d.Format);
@@ -341,15 +504,24 @@ public:
                 if (RELAY_FAILED(neural->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,
                     i ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&s.local[i])))) return false;
             }
-            UINT64 bytes=0;
-            game->GetCopyableFootprints(&d,0,1,0,&fp[i],nullptr,nullptr,&bytes);
-            D3D12_PLACED_SUBRESOURCE_FOOTPRINT remoteLayout{};
-            neural->GetCopyableFootprints(&d,0,1,0,&remoteLayout,nullptr,nullptr,nullptr);
-            if (!bytes || bytes==UINT64_MAX || fp[i].Footprint.RowPitch!=remoteLayout.Footprint.RowPitch) {
-                LOG_ERROR("[DualGPU] Invalid layout lane={} format={} bytes={} pitches={}/{}",
-                          i,(UINT)d.Format,bytes,fp[i].Footprint.RowPitch,remoteLayout.Footprint.RowPitch);
-                lastError=E_INVALIDARG;
-                return false;
+            // All other descriptor fields are normalized above. The offset
+            // depends on earlier lanes, so always recompute it on this frame.
+            auto& entry=layouts[i];
+            const auto& layout=entry.fp.Footprint;
+            UINT64 bytes=entry.bytes;
+            if (cache && bytes && layout.Width==d.Width && layout.Height==d.Height && layout.Format==d.Format) {
+                fp[i]=entry.fp;
+            } else {
+                game->GetCopyableFootprints(&d,0,1,0,&fp[i],nullptr,nullptr,&bytes);
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT remoteLayout{};
+                neural->GetCopyableFootprints(&d,0,1,0,&remoteLayout,nullptr,nullptr,nullptr);
+                if (!bytes || bytes==UINT64_MAX || fp[i].Footprint.RowPitch!=remoteLayout.Footprint.RowPitch) {
+                    LOG_ERROR("[DualGPU] Invalid layout lane={} format={} bytes={} pitches={}/{}",
+                              i,(UINT)d.Format,bytes,fp[i].Footprint.RowPitch,remoteLayout.Footprint.RowPitch);
+                    lastError=E_INVALIDARG;
+                    return false;
+                }
+                if (cache) entry={fp[i],bytes};
             }
             fp[i].Offset=total;
             total+=(bytes+511)&~UINT64(511);
@@ -357,16 +529,41 @@ public:
         if (!reserve(s,total) || !s.send.begin(game.Get(),lastError) || !s.receive.begin(neural.Get(),lastError)) return false;
         if (!prepareTiming(s,producer)) return false;
         auto out=s.send.list.Get(); auto in=s.receive.list.Get();
-        if (rendered) out->EndQuery(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
+        s.hadConversion=convertZ;
+        const bool separate=convertZ && !data.relayBatch;
+        if (separate && !s.convert.begin(game.Get(),lastError)) return false;
+        auto* capture=separate?s.convert.list.Get():out;
+        if (rendered) capture->EndQuery(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
+        if (convertZ) {
+            if (!depth(s,capture,states[2],fp[2])) return false;
+            if (!data.relayDepth) {
+                input[2]=s.zTemp.Get();
+                states[2]=D3D12_RESOURCE_STATE_COPY_SOURCE;
+            }
+        }
+        if (rendered) capture->EndQuery(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2);
+        if (separate && RELAY_FAILED(capture->Close())) return false;
+        if (data.relayBatch && !data.relayMotion) {
+            if (!scratch(s.mvTemp,input[1]->GetDesc(),false)) return false;
+            constexpr auto read=D3D12_RESOURCE_STATE_COPY_SOURCE;
+            transition(out,input[1],states[1],read);
+            transition(out,s.mvTemp.Get(),read,D3D12_RESOURCE_STATE_COPY_DEST);
+            out->CopyResource(s.mvTemp.Get(),input[1]);
+            transition(out,s.mvTemp.Get(),D3D12_RESOURCE_STATE_COPY_DEST,read);
+            transition(out,input[1],read,states[1]);
+            input[1]=s.mvTemp.Get(); states[1]=read;
+        }
         for (unsigned i=0;i<Channels;++i) {
             if (!input[i]) continue;
             D3D12_TEXTURE_COPY_LOCATION tex{}, shared{};
             tex.pResource=input[i]; tex.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             shared.pResource=asyncCopy ? s.packed.Get() : s.buffer[0].Get(); shared.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             shared.PlacedFootprint=fp[i];
-            transition(out,input[i],states[i],D3D12_RESOURCE_STATE_COPY_SOURCE);
-            out->CopyTextureRegion(&shared,0,0,0,&tex,nullptr);
-            transition(out,input[i],D3D12_RESOURCE_STATE_COPY_SOURCE,states[i]);
+            if (i!=2 || !data.relayDepth) {
+                transition(out,input[i],states[i],D3D12_RESOURCE_STATE_COPY_SOURCE);
+                out->CopyTextureRegion(&shared,0,0,0,&tex,nullptr);
+                transition(out,input[i],D3D12_RESOURCE_STATE_COPY_SOURCE,states[i]);
+            }
             shared.pResource=s.buffer[1].Get(); tex.pResource=s.local[i].Get();
             const auto rest=i ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COMMON;
             transition(in,tex.pResource,rest,D3D12_RESOURCE_STATE_COPY_DEST);
@@ -377,18 +574,24 @@ public:
         if (!motion(s,data)) return false;
         if (rendered) {
             out->EndQuery(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
-            out->ResolveQueryData(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,s.ticks.Get(),0);
+            out->ResolveQueryData(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,3,s.ticks.Get(),0);
         }
         if (RELAY_FAILED(out->Close()) || RELAY_FAILED(in->Close())) return false;
         // The producer restores all game textures before COPY can touch the
         // private snapshot. Buffers decay to COMMON between submissions.
         if (asyncCopy) {
             if (!s.copy.begin(game.Get(),lastError,D3D12_COMMAND_LIST_TYPE_COPY)) return false;
+            if (s.copyQueries) s.copy.list->EndQuery(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
             s.copy.list->CopyBufferRegion(s.buffer[0].Get(),0,s.packed.Get(),0,total);
+            if (s.copyQueries) {
+                s.copy.list->EndQuery(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+                s.copy.list->ResolveQueryData(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,s.copyTicks.Get(),0);
+            }
             if (RELAY_FAILED(s.copy.list->Close())) return false;
         }
         ++seq;
         if (rendered && RELAY_FAILED(producer->Signal(rendered.Get(),seq))) return false;
+        if (separate) s.convert.run(producer);
         s.send.run(producer);
         auto* sender=producer;
         if (asyncCopy) {
@@ -412,6 +615,9 @@ public:
         };
         data.velocityBefore=history(1,hadVelocity); data.depthBefore=history(2,hadDepth);
         hadVelocity=data.velocity!=nullptr; hadDepth=data.depth!=nullptr;
+        if (seq==1 || seq%300==0)
+            LOG_INFO("[DualGPU] producer frame={} directMV={} packedDepth={} batch={} layoutCache={} timing={}",
+                seq,data.relayMotion,data.relayDepth,data.relayBatch,cache,timing);
         if (seq==1 || seq%300==0)
             LOG_INFO("[DualGPU] frame {} bytes {} directColor={} motion={} depth={} HUDless={} UI={}", seq,total,picture==bridge,
                      hadVelocity,hadDepth,data.hudless!=nullptr,data.ui!=nullptr);

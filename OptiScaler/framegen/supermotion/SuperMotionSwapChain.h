@@ -4,9 +4,11 @@
 #include <dxgi1_6.h>
 #include <d3d12.h>
 #include <mutex>
+#include <wrl/client.h>
 
 struct SuperMotionNativeFrameData
 {
+    bool relayMotion = false, relayDepth = false, relayBatch = false;
     ID3D12Resource* velocity = nullptr;
     D3D12_RESOURCE_STATES velocityState = D3D12_RESOURCE_STATE_COMMON;
     UINT velocityWidth = 0;
@@ -99,6 +101,7 @@ class SuperMotionSwapChain final : public IDXGISwapChain4
     ULONG _refCount = 1;
     bool _engineReady = false;
 
+    Microsoft::WRL::ComPtr<ID3D12Resource> _relayVelocity, _relayDepth;
     std::mutex _nativeDataMutex;
     SuperMotionNativeFrameData _nativeData {};
 
@@ -116,6 +119,7 @@ class SuperMotionSwapChain final : public IDXGISwapChain4
 
     bool IsReady() const { return _buffers[0] != nullptr && _real3 != nullptr && (!_relay || _engineReady); }
     IDXGISwapChain1* Real() const { return _real; }
+    void PlanRelayCapture(SuperMotionNativeFrameData& data, ID3D12CommandQueue* queue);
     void SetNativeFrameData(const SuperMotionNativeFrameData& data);
 
     // IUnknown
