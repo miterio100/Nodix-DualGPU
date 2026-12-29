@@ -20,7 +20,7 @@ inline void prime(D3d12Proxy::PFN_D3D12CreateDevice create)
     ScopedSkipSpoofingThread realNames{};
     const auto factoryFn=DxgiProxy::CreateDxgiFactory1_();
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-    if (!factoryFn || FAILED(factoryFn(IID_PPV_ARGS(&factory)))) return;
+    if (!factoryFn || FAILED(factoryFn(__uuidof(IDXGIFactory1), factory.GetAddressOf()))) return;
     for (UINT i=0;;++i) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> a;
         if (FAILED(factory->EnumAdapters1(i,&a))) return;
