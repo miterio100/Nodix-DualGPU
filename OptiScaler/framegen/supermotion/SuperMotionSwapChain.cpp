@@ -4642,7 +4642,10 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         LearnTell();
     }
 
+    dualFgInput = _relay && nativeMVs && g_opti_frame.depth && !g_opti_frame.reset &&
+                  lfCore.direct_queue == _computeQueue;
     ShowPassThrough(g_inproc_pipe);
+    dualFgInput = false;
     return S_OK;
 }
 

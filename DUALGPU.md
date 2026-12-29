@@ -105,3 +105,21 @@ With LF_PHASE=1 check NR double buffered, prior pending and slot waits every
 120 frames. Compare prevNR, prevFG, allocator waits, capture-to-ready, real
 cadence and presentation latency. A shorter prevNR wait alone may just move
 the stall to FG or command allocator reuse.
+
+## Asynchronous DLSS-G retirement
+
+Set NODIX_ASYNC_FG=1 before launch to opt in. Default off. The native dual
+GPU path requires SM_SERIAL=0, DLSS-G 2x at full picture size, game motion
+and depth, and HUD AI off. Resets, missing inputs and unsupported modes
+drain pending work and use the original single-bank path.
+
+Two sets of NGX parameters, still-tile descriptor tables, counter readbacks
+and GPU queries retire on the same direct queue. Each output slot owns its
+DLSS-G disable-interpolation readback. The presenter checks it after the
+pair fence and skips the synthetic image on a failed decision read.
+
+Compare with identical allocator count, luma batching and NODIX_ASYNC_NR.
+LF_PHASE=1 reports FG double buffered, prior pending and reuse waits over
+120 samples. Check prevFG, allocator waits, presenter decision waits,
+real cadence, generated cadence and capture-to-Present latency together.
+The 9.48 ms reference used 8 allocators with NR and luma batching enabled.

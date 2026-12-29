@@ -162,6 +162,8 @@ struct FgSlot {
     UINT64 taken = 0;
     std::atomic<double> done_at{0.0};
     std::atomic<bool> denied{false};
+    winrt::com_ptr<ID3D12Resource> decision;
+    bool asyncDecision = false;
     // Round 53, Adaptive MFG (AdaptiveLay): the pair's pictures at the output's own even beat - for each, its moment
     // (absolute, the frame clock's), its place between the two real frames, and what it is (a frame in between, by
     // its index; -1 the real frame after, -2 the real frame before). 0: the pair is shown as always.
@@ -375,7 +377,7 @@ static int FgMadeFor(unsigned index, unsigned count, unsigned made)
 // picture's size (30). Now the pair's work is taken up when the next pair is
 // about to be recorded (FgCollect): the next frame is captured, and its small
 // luma read and judged, while the card makes the frames in between of this
-// one. One generator's list is in flight at most.
+// one. Dual GPU DLSS-G can opt into a second bank for the preceding pair.
 //
 // Not with a motion field of the engine's handed to the generator: the
 // optical flow has a queue of its own, and what it writes for the next frame
@@ -445,13 +447,106 @@ static unsigned FgDrawAhead(bool reading_back, unsigned between)
 // The pending pair's work: waited for, and what it left read - whether the
 // generator said its frames are not to be shown, what it cost, how many
 // tiles were at rest. False: the card did not answer.
-static bool FgCollect()
+// Only the in-process dual adapter path sets this around ShowPassThrough.
+// The presenter owns the decision readback once the pair is published.
+static thread_local bool dualFgInput = false;
+static void FgSwapCostBank();
+static void FgReleaseCostBanks();
+static struct FgSecondBank
+{
+    FgPending pending;
+    NVSDK_NGX_Parameter *params = nullptr;
+    winrt::com_ptr<ID3D12DescriptorHeap> stillHeap;
+    winrt::com_ptr<ID3D12Resource> countBack;
+    bool counted = false, ready = false, failed = false;
+
+    void flip()
+    {
+        std::swap(pending, g_fg_pending);
+        std::swap(params, g_fg.params);
+        std::swap(stillHeap, g_fg_still.heap);
+        std::swap(countBack, g_fg_still.count_back);
+        std::swap(counted, g_fg_still.counted);
+        FgSwapCostBank();
+    }
+
+    void release()
+    {
+        if (params) NVSDK_NGX_D3D12_DestroyParameters(params);
+        params = nullptr;
+        stillHeap = nullptr;
+        countBack = nullptr;
+        pending = {};
+        counted = ready = failed = false;
+        for (auto &slot : g_fg.slots)
+        {
+            slot.asyncDecision = false;
+            slot.decision = nullptr;
+        }
+    }
+
+    bool ensure()
+    {
+        if (ready || failed) return ready;
+        failed = true;
+        if (!g_fg.params || !g_fg.disable_readback || !g_fg_still.ready ||
+            !g_fg_still.heap || !g_fg_still.count_back) return false;
+        const auto heap = g_fg_still.heap->GetDesc();
+        D3D12_HEAP_PROPERTIES back = {};
+        back.Type = D3D12_HEAP_TYPE_READBACK;
+        auto clone = [&](ID3D12Resource *src, winrt::com_ptr<ID3D12Resource> &dst) {
+            const auto desc = src->GetDesc();
+            return SUCCEEDED(lfCore.device->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE,
+                &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(dst.put())));
+        };
+        if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&params)) || !params ||
+            FAILED(lfCore.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(stillHeap.put()))) ||
+            !clone(g_fg_still.count_back.get(), countBack)) return false;
+        for (auto &slot : g_fg.slots)
+            if (!clone(g_fg.disable_readback.get(), slot.decision)) return false;
+        failed = false;
+        ready = true;
+        Trace("[DualGPU] FG two banks ready, per-pair NGX decisions");
+        return true;
+    }
+} g_fg_second;
+
+// Called by the presenter while the slot is exclusively in state 3.
+// With normal drawing the pair fence has already passed. Never map early.
+static bool FgDecisionAllows(FgSlot &slot)
+{
+    if (!slot.asyncDecision) return true;
+    if (!slot.decision || !slot.mark) return false;
+    const UINT64 done = lfCore.timeline->GetCompletedValue();
+    if (done == UINT64_MAX) return false;
+    if (done < slot.mark)
+    {
+        const double started = LatencyNow();
+        if (!FgAwaitPatient(lfCore.timeline, slot.mark)) return false;
+        const double waited = (LatencyNow() - started) * 1000.0;
+        static ULONGLONG lastReport = 0;
+        const ULONGLONG tick = GetTickCount64();
+        if (waited >= 0.25 && tick - lastReport >= 1000)
+        {
+            Trace("[DualGPU] FG presenter waited %.3f ms for decision", waited);
+            lastReport = tick;
+        }
+    }
+    BYTE *bytes = nullptr;
+    D3D12_RANGE read = {0, 4}, written = {0, 0};
+    if (FAILED(slot.decision->Map(0, &read, reinterpret_cast<void **>(&bytes)))) return false;
+    const bool allowed = bytes[0] == 0;
+    slot.decision->Unmap(0, &written);
+    return allowed;
+}
+
+static bool FgRetireBank()
 {
     const FgPending p = g_fg_pending;
     if (p.mark == 0) return true;
-    g_fg_pending.mark = 0;
     const double from = LatencyNow();
     if (!FgAwait(lfCore.timeline, p.mark, 30000)) return false;
+    g_fg_pending = {};
     if (dualMeasuring) dualSample.fg += (LatencyNow() - from) * 1000.0;
     g_steady.fence_us += static_cast<unsigned>(std::clamp((LatencyNow() - from) * 1e6, 0.0, 1e6));
     FgCostRead();
@@ -468,6 +563,16 @@ static bool FgCollect()
     }
     if (!allowed && p.slot && p.slot->sequence == p.sequence) p.slot->denied = true;
     return true;
+}
+
+// The active bank is the oldest after a flip. Resize, reset, fallback
+// and shutdown retire both banks before any resource is repurposed.
+static bool FgCollect()
+{
+    if (!FgRetireBank()) return false;
+    if (!g_fg_second.pending.mark) return true;
+    g_fg_second.flip();
+    return FgRetireBank();
 }
 
 // When a pair's work was done, to the presenter (it paces by it): the card
@@ -570,6 +675,8 @@ static void CloseFgResources()
     CmdCarryFlush();
     StopFgPresentation();
     if (g_fg.feature) { g_fg.release(g_fg.feature); g_fg.feature = nullptr; }
+    g_fg_second.release();
+    FgReleaseCostBanks();
     // XeSS MFG: the library's swap chain goes before the pictures its frames were copied into.
     if (XeSelected()) XeClose();
     // MSM FG: what it works in (its passes stay).
@@ -1479,7 +1586,7 @@ static void FgPresenter()
             // The generator said, once its work was done, that this pair has
             // no frames in between to show: the next picture is drawn over it.
             // (Only one at a time is drawn where that can come after the drawing: DLSS MFG, FgDrawAhead.)
-            if (synthetic && d.ahead == 0 && chosen->denied.load()) { ++denied_frames; return; }
+            if (synthetic && (!FgDecisionAllows(*chosen) || (d.ahead == 0 && chosen->denied.load()))) { ++denied_frames; return; }
             // A frame's moment far ahead of now is no moment to wait for (round 11: a session's log showed the
             // presenter standing for two seconds while frames kept being taken - "very bad lag" - and nothing in
             // it that said where). It is shown now, and the delay learnt anew.
@@ -2084,7 +2191,32 @@ static struct FgCost
     double long_sums[kMarks] = {};
     unsigned long_pairs = 0, told = 0;
     ULONGLONG long_since = 0;
-} g_fg_cost;
+} g_fg_cost, g_fg_cost_other;
+
+// Query targets and labels belong to the submitted list. Keep the rolling
+// timing sums common to both banks so the reporting window stays unchanged.
+static void FgSwapCostBank()
+{
+    auto &a = g_fg_cost;
+    auto &b = g_fg_cost_other;
+    std::swap(a.heap, b.heap);
+    std::swap(a.readback, b.readback);
+    std::swap(a.used, b.used);
+    std::swap(a.labels, b.labels);
+    std::swap(a.rate, b.rate);
+    std::swap(a.on, b.on);
+    std::swap(a.diag, b.diag);
+}
+
+static void FgReleaseCostBanks()
+{
+    for (auto *c : {&g_fg_cost, &g_fg_cost_other})
+    {
+        if (c->heap) c->heap->Release();
+        if (c->readback) c->readback->Release();
+        *c = {};
+    }
+}
 
 // The time stamps are taken on every pair (they cost nothing to speak of);
 // SM_DIAG=1 has them told every two seconds, step by step.
@@ -2638,8 +2770,6 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     // The pair is then shown by the nearest of them, as a pair with fewer made than shown is.)
     if (XeSelected() && evaluated) evaluated = std::min(XeCount(evaluated, !rebuilt), g_fg_count);
     static bool ngx_rested = false;
-    auto p = g_fg.params;
-    if (p) p->Reset();
     NVSDK_NGX_DLSSG_Opt_Eval_Params opt = {};
     for (int i = 0; i < 4; ++i)
         opt.cameraViewToClip[i][i] = opt.clipToCameraView[i][i] = opt.clipToLensClip[i][i] =
@@ -2671,9 +2801,22 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     // than there is room for only ever leaves every other frame out.
     if (!real) { g_fg_starved = true; ++g_steady.no_room; return true; }
     const std::shared_ptr<FgReal> before = interpolate ? g_fg.latest : nullptr;
-    // The pair before: its work is waited for here, when this one is about
-    // to be recorded - not before the frame was taken.
-    if (!FgCollect()) { g_fg.failed = true; CloseFgResources(); return false; }
+    // All GPU-only scratch stays ordered on the same direct queue. The
+    // output textures already rotate through the presenter's four slots.
+    static const bool requestAsync = DualFrameRelay::enabled("NODIX_ASYNC_FG");
+    const bool asyncFg = requestAsync && dualFgInput && FgPipelined() && NgxSelected() &&
+                         !FgXessTensor() && !real->low && evaluated == 1 && count == 1 &&
+                         !restart && before && !smOpt.hud_ai.load() && g_fg_second.ensure();
+    if (dualMeasuring && asyncFg)
+    {
+        const UINT64 done = lfCore.timeline->GetCompletedValue();
+        dualSample.fgDouble = true;
+        dualSample.fgPending = g_fg_second.pending.mark > done;
+        dualSample.fgReuseWait = g_fg_pending.mark > done;
+    }
+    if (!(asyncFg ? FgRetireBank() : FgCollect())) { g_fg.failed = true; CloseFgResources(); return false; }
+    auto p = g_fg.params;
+    if (p) p->Reset();
     if (!CmdOpen()) { g_fg.failed = true; CloseFgResources(); return false; }
     g_fg_cost.used = 0;
     FgCostMark(lfCore.cmd, "start");
@@ -3048,6 +3191,10 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     }
     // The reserved slot is invisible to the presenter until it is handed over,
     // below, once this list is sent.
+    // The recorded copy targets the current readback. Give that resource
+    // to the presentation slot and take back its last retired decision.
+    slot->asyncDecision = asyncFg;
+    if (asyncFg) std::swap(slot->decision, g_fg.disable_readback);
     // Hand it the generated textures and reuse its old buffers next frame.
     // (XeSS MFG: the frames stay where the library draws them - XeMake says in which pictures, below.)
     for (unsigned i = 0; i < evaluated && !XeSelected(); ++i)
@@ -3080,6 +3227,7 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     const double wait_from = LatencyNow();
     if (!(MsmSelected() && smOpt.msm_ai.load())) FgClearOfPresent();     // (SMAI: held before its network went, above)
     const UINT64 fg_fence = CmdSubmit();
+    if (!fg_fence) { g_fg.failed = true; CloseFgResources(); return false; }
     // XeSS MFG: now the library is asked - the frame is on its way into its
     // back buffer - and says which of its pictures the pair's frames in
     // between are drawn into (xe_tap.h): those are the pair's pictures. Not
@@ -3137,7 +3285,7 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
         // The pair's still map is given to a frame rebuilt from the real ones
         // whatever it holds; a frame made at the picture's size goes through
         // it only when the pair before had tiles at rest.
-        slot->protect = interpolate && before != nullptr && !MsmSelected() && (real->low != nullptr || g_fg_still_before > 0);
+        slot->protect = interpolate && before != nullptr && !MsmSelected() && (asyncFg || real->low != nullptr || g_fg_still_before > 0);
         // Keep all requested phases evenly spaced at the display's attainable
         // rate. A fast incoming pair must not compress x4 into tiny deadlines
         // which cancel phases while the compositor is still busy.
@@ -3159,10 +3307,11 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     g_fg_pending.mark = fg_fence;
     g_fg_pending.slot = slot;
     g_fg_pending.sequence = g_fg.sequence;
-    g_fg_pending.evaluated = evaluated;
+    g_fg_pending.evaluated = asyncFg ? 0u : evaluated;
+    if (asyncFg) g_fg_second.flip();
     // SM_DIAG=1: how long the pair waits for the optical flow, and then for
     // the card to run the generator.
-    if (FgCostDiag() && !FgPipelined())
+    if (!FgPipelined() && FgCostDiag())
     {
         static double copy_sum = 0.0, flow_sum = 0.0, list_sum = 0.0, lead_sum = 0.0;
         static unsigned waits = 0;
