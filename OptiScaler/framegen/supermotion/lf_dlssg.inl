@@ -185,6 +185,16 @@ struct FgSlot {
     winrt::com_ptr<ID3D12Resource> hud;
     bool hud_on = false;
 };
+static constexpr unsigned kFgPairSlots = 6;
+static_assert(kFgPairSlots + 1 <= MAXIMUM_WAIT_OBJECTS);
+
+// Producer owns the controller. Loss counters are protected by g_fg.mutex.
+struct FgPendingControl {
+    unsigned limit = 3, frames = 0, waits = 0, timeouts = 0, stale = 0, peak = 0;
+    unsigned replaced = 0, late = 0, noReal = 0, noSlot = 0;
+    double last = 0, period = 1.0 / 60.0, waitMs = 0;
+};
+
 static struct FgState {
     NVSDK_NGX_Parameter *capabilities = nullptr;
     decltype(NVNGXProxy::D3D12_DestroyParametersRaw()) freeCapabilities = nullptr;
@@ -196,7 +206,7 @@ static struct FgState {
     NVSDK_NGX_Handle *feature = nullptr;
     StagedTexture depth;
     winrt::com_ptr<ID3D12Resource> motion;
-    std::shared_ptr<FgReal> reals[6];     // the pool: four pairs in flight, each with the frame before it, and the next
+    std::shared_ptr<FgReal> reals[kFgPairSlots + 2]; // previous and incoming real in addition to queued pairs
     std::shared_ptr<FgReal> latest;       // the real frame of the pair before (the loop's thread)
     winrt::com_ptr<ID3D12Resource> output[kFgMost];
     unsigned room = 0;          // the frames in between a pair has places for (FgRoom, when they were made)
@@ -204,7 +214,9 @@ static struct FgState {
     UINT w = 0, height = 0, mw = 0, mh = 0;
     UINT full_w = 0, full_h = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    FgSlot slots[4];
+    FgSlot slots[kFgPairSlots];
+    FgPendingControl pendingControl;
+    std::condition_variable roomAvailable;
     std::mutex mutex;
     std::condition_variable wake;
     std::thread thread;
@@ -214,7 +226,7 @@ static struct FgState {
     bool history = false;
     double source_time = 0, extra_budget = 0;
     std::atomic<unsigned> captured{0};
-    ~FgState() { stop = true; wake.notify_all(); if (thread.joinable()) thread.join(); }
+    ~FgState() { stop = true; wake.notify_all(); roomAvailable.notify_all(); if (thread.joinable()) thread.join(); }
 } g_fg;
 #include "lf_fg_still.inl"
 #include "sm_rebuild.inl"
@@ -630,13 +642,13 @@ struct ExitSafeThread : std::thread
 static ExitSafeThread g_fg_done_thread;
 static void FgDoneWatch()
 {
-    HANDLE handles[5] = {};
-    for (int i = 0; i < 4; ++i) handles[i] = g_fg.slots[i].done_event;
-    handles[4] = g_fg_done_stop;
+    HANDLE handles[kFgPairSlots + 1] = {};
+    for (unsigned i = 0; i < kFgPairSlots; ++i) handles[i] = g_fg.slots[i].done_event;
+    handles[kFgPairSlots] = g_fg_done_stop;
     for (;;)
     {
-        const DWORD got = WaitForMultipleObjects(5, handles, FALSE, INFINITE);
-        if (got < WAIT_OBJECT_0 || got >= WAIT_OBJECT_0 + 4) return;
+        const DWORD got = WaitForMultipleObjects(kFgPairSlots + 1, handles, FALSE, INFINITE);
+        if (got >= WAIT_OBJECT_0 + kFgPairSlots) return;
         FgSlot &slot = g_fg.slots[got - WAIT_OBJECT_0];
         const UINT64 mark = slot.watched.load();
         if (mark && lfCore.timeline && lfCore.timeline->GetCompletedValue() >= mark && slot.done_at.load() == 0.0)
@@ -678,7 +690,9 @@ static void StopFgPresentation()
     FgDoneWatchStop();
     g_fg.stop = true;
     g_fg.wake.notify_all();
+    g_fg.roomAvailable.notify_all();
     if (g_fg.thread.joinable()) g_fg.thread.join();
+    g_fg.pendingControl = {};
     // Hand the swapchain back to the ordinary present path: default latency,
     // the waitable handle dies with the swapchain, not with us.
     if (lfShow.chain != nullptr)
@@ -746,8 +760,70 @@ static void FgStopIfFailed()
     if (g_fg.failed && (g_fg.feature || XeLive() || g_fg.thread.joinable())) CloseFgResources();
 }
 
-// The presenter has its own command list/allocator/fence. The producer never
-// waits for frame pacing. Slots being displayed cannot be recycled by it.
+// Throttle the producer before transfer, never between NR and FG. The
+// presenter can release slots while we wait. A timeout permits using the
+// reserve instead of stalling indefinitely on a slow or paused presenter.
+static void FgLimitPendingPairs()
+{
+    static const bool enabled = [] {
+        char v[4]{};
+        return GetEnvironmentVariableA("NODIX_ADAPTIVE_PENDING", v, sizeof(v)) != 1 || v[0] != '0';
+    }();
+    if (!g_fg.thread.joinable() || g_fg.stop || g_fg.failed) return;
+    const double now = LatencyNow();
+    std::unique_lock<std::mutex> lock(g_fg.mutex);
+    auto& c = g_fg.pendingControl;
+    if (c.last && now - c.last > 0.25) c = {};
+    const double dt = now - c.last;
+    c.last = now;
+    if (dt >= 0.004 && dt <= 0.060)
+        c.period += 0.1 * (dt - c.period);
+    unsigned occupied = 0;
+    double oldest = 0;
+    for (const auto& slot : g_fg.slots)
+    {
+        if (slot.state != 0) ++occupied;
+        if (slot.state == 2) oldest = std::max(oldest, now - slot.ready_at);
+    }
+    c.peak = std::max(c.peak, occupied);
+    if (oldest > 2.5 * c.period) ++c.stale;
+    if (enabled && occupied >= c.limit)
+    {
+        ++c.waits;
+        const auto budget = std::chrono::microseconds(
+            static_cast<long long>(std::clamp(c.period * 1e6, 4000.0, 22000.0)));
+        const double start = LatencyNow();
+        if (!g_fg.roomAvailable.wait_for(lock, budget, [&] {
+                if (g_fg.stop || g_fg.failed) return true;
+                unsigned busy = 0;
+                for (const auto& slot : g_fg.slots) if (slot.state != 0) ++busy;
+                return busy < c.limit;
+            })) ++c.timeouts;
+        c.waitMs += (LatencyNow() - start) * 1000.0;
+    }
+    // React to sustained backlog, not a single late pair. Let a constrained
+    // producer regain overlap only when queued pairs are young and intact.
+    if (++c.frames < 30) return;
+    const auto sample = c;
+    const unsigned lost = c.late + c.replaced + c.noReal + c.noSlot;
+    unsigned next = c.limit;
+    if (enabled && (c.stale >= 6 || lost >= 2))
+        next = std::max(2u, c.limit - 1);
+    else if (enabled && !lost && !c.stale && c.waits >= 15 && c.waitMs > 3.0 * c.period * 1000.0)
+        next = std::min(kFgPairSlots - 2, c.limit + 1);
+    c = {};
+    c.limit = next;
+    c.period = sample.period;
+    c.last = now;
+    lock.unlock();
+    if (PhasesOn())
+        Trace("[DualGPU] pending pairs n=%u adaptive=%d limit=%u->%u peak=%u stale=%u waits=%u timeouts=%u gateMs/frame=%.3f replaced=%u expired=%u noReal=%u noSlot=%u",
+              sample.frames, int(enabled), sample.limit, next, sample.peak, sample.stale,
+              sample.waits, sample.timeouts, sample.waitMs/sample.frames, sample.replaced,
+              sample.late, sample.noReal, sample.noSlot);
+}
+
+// The presenter owns its command list, allocator and fence.
 static void FgPresenter()
 {
     g_fg_count_cap = 0;
@@ -1384,6 +1460,7 @@ static void FgPresenter()
             FgSlot *done = held_pairs.front().first;
             done->state = 0;
             done->real.reset(); done->before.reset();
+            g_fg.roomAvailable.notify_one();
             held_pairs.erase(held_pairs.begin());
         }
     };
@@ -1439,6 +1516,8 @@ static void FgPresenter()
                 chosen->real.reset(); chosen->before.reset();
                 ++pace.dropped;
                 ++dropped_pairs;
+                ++g_fg.pendingControl.late;
+                g_fg.roomAvailable.notify_one();
                 --waiting;
                 chosen = nullptr;
                 for (auto &s : g_fg.slots)
@@ -1768,6 +1847,7 @@ static void FgPresenter()
             std::lock_guard<std::mutex> lock(g_fg.mutex);
             chosen->state = 0;
             chosen->real.reset(); chosen->before.reset();
+            g_fg.roomAvailable.notify_one();
         }
         quick = false;
         reportCadence();
@@ -2834,6 +2914,7 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     {
         std::lock_guard<std::mutex> lock(g_fg.mutex);
         for (auto &candidate : g_fg.reals) if (candidate && candidate.use_count() == 1) { real = candidate; break; }
+        if (!real) ++g_fg.pendingControl.noReal;
     }
     // Every one in flight (the presenter far behind): this frame is let go,
     // and the presenter learns its delay anew - one that holds more pairs
@@ -2841,7 +2922,7 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     if (!real) { g_fg_starved = true; ++g_steady.no_room; return true; }
     const std::shared_ptr<FgReal> before = interpolate ? g_fg.latest : nullptr;
     // All GPU-only scratch stays ordered on the same direct queue. The
-    // output textures already rotate through the presenter's four slots.
+    // output textures already rotate through the presenter's slots.
     static const bool requestAsync = DualFrameRelay::enabled("NODIX_ASYNC_FG") || DualFrameRelay::enabled("NODIX_TRIPLE_FG");
     const bool asyncFg = requestAsync && dualFgInput && FgPipelined() && NgxSelected() &&
                          !FgXessTensor() && !real->low && evaluated == 1 && count == 1 &&
@@ -3209,10 +3290,14 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
         if (!slot)
         {
             for (auto &s : g_fg.slots) if (s.state == 2 && (!slot || s.sequence < slot->sequence)) slot = &s;
-            if (slot) g_fg_overrun += slot->count + 1;
+            if (slot) {
+                g_fg_overrun += slot->count + 1;
+                ++g_fg.pendingControl.replaced;
+            }
         }
         if (!slot)
         {
+            ++g_fg.pendingControl.noSlot;
             // Starvation: every slot is mid-flight. The submitted work still
             // ends here - record its token, or PresentFrame hands the defer
             // contract a STALE g_fg_present_fence from an earlier frame and

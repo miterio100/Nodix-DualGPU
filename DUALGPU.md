@@ -72,7 +72,24 @@ Exclude loading and report sample counts. Do not infer input latency from DXGI.
 ## Dual GPU allocator and luma experiments
 
 Set these process environment variables before launch. Restart between profiles.
-Keep NODIX_ASYNC_LUMA=1, SM_SERIAL=0, SM_PRESENT_CLEAR=0 and QueueTarget=1.
+Keep NODIX_ASYNC_LUMA=1, SM_SERIAL=0, SM_PRESENT_CLEAR=0 and QueueTarget=0.
+
+### Presentation backlog
+
+The presenter has six pair slots and eight real-frame textures. For dual GPU
+FG, NODIX_ADAPTIVE_PENDING defaults to 1. Set it to 0 before launch for a
+six-slot control run. QueueTarget=0 uses median pacing regardless of P95.
+
+Before transfer the producer targets three occupied slots, including pairs
+being displayed. Every 30 eligible frames the target moves within 2–4.
+Stale pairs or repeated losses lower the target. Sustained waiting with
+fresh pairs and no losses raises it. The wait releases the slot mutex and
+times out after one estimated source interval clamped to 4–22 ms. On timeout
+the extra slots can absorb bursts. Existing fence and overload rules apply.
+
+LF_PHASE=1 logs gateMs/frame (included in pre-capture time), peak occupancy,
+timeouts, producer replacements, presenter expirations and allocation misses.
+Compare real sequence gaps and relay-to-present time with identical settings.
 
 - NODIX_ALLOCATOR_RING accepts 3 (default), 6 or 8. This controls the number
   of reusable direct command allocators on the neural device. It does not

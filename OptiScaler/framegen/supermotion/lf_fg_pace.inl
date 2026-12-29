@@ -125,7 +125,7 @@ struct FgPace
         // between its two frames (160 ms where the others take 20), and at
         // Queue target 1 and 2 the largest of six needs is the one "wanted" -
         // the delay stayed at 113 ms and came down a millisecond and a half a
-        // second, long enough to push pairs out of the four slots at 60 FPS.
+        // second, long enough to push pairs out of the slots at 60 FPS.
         //
         // Once (round 3): the count went back to five here and came to six
         // again with the very next pair, so this was every pair's lot - the
@@ -165,7 +165,7 @@ struct FgPace
             // pace does not show it. But far above what is asked (the first
             // pairs of a run left it there, or a stall that passed) that is
             // seconds of every frame shown later than it need be, and with
-            // four pairs' room in flight it can be more than there is room
+            // limited room in flight it can be more than there is room
             // for: then a twelfth of the way each pair.
             const double above = -off - 0.0005;
             // (Ultra Smooth: half as fast - after a hitch it could not hide the delay is what the hitch left it, and

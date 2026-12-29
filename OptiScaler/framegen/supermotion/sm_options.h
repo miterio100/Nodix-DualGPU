@@ -12,7 +12,7 @@ struct Options
     std::atomic<int> multiplier{4};    // x2..x6
     std::atomic<int> flow{35};         // frames in between are made at this share of the picture, percent (game 7 only)
     std::atomic<int> game{7};          // the kind of game (kGameKinds); 7: as set, by flow
-    std::atomic<int> queue{1};         // Queue target: 0 least delay, 1 balanced, 2 smoothest
+    std::atomic<int> queue{0};         // Queue target: 0 least delay, 1 balanced, 2 smoothest
     std::atomic<int> still{1};         // what does not move stays put (lf_fg_still.inl)
     std::atomic<int> guard{0};         // 1: no frames in between while the picture moves too fast for them (sm_guard.inl)
     std::atomic<int> msm_ai{0};        // round 52: SMFG's frames made by a neural network on the card's AI units (msm_ai.h): 1 SMFG Net (round 87), 2 RIFE

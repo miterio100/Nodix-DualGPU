@@ -916,7 +916,7 @@ class Config
     CustomOptional<int> SM_GameType { 0 };         // 0=Balanced, 1=Competitive, 2=Fast Action, 3=Open World, 4=Strategy, 5=2D/Pixel, 6=As Set
     CustomOptional<bool> SM_FixedBeat { true };    // Even pacing (fixed beat)
     CustomOptional<bool> SM_UltraSmooth { false }; // Ultra Smooth (extra frame cushion)
-    CustomOptional<int> SM_QueueTarget { 1 };      // 0..2
+    CustomOptional<int> SM_QueueTarget { 0 };      // 0..2
     CustomOptional<bool> SM_ScreenLimit { true };  // Cap generated output to display refresh rate
     CustomOptional<int> SM_FrameLimit { 0 };       // 0=off, 20..360 FPS
     CustomOptional<bool> SM_FastMotionGuard { false };

@@ -4434,6 +4434,10 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     if (_relay && _relay->failed()) return _relay->failure();
     const bool profileRelay = _relay && PhasesOn();
     const double relayStart = profileRelay ? PhaseClock() : 0.0;
+    if (_relay && FgRequested() && !g_opti_frame.reset)
+        FgLimitPendingPairs();
+    // Keep the gate in end-to-end latency, but separate from transfer time.
+    const double transferStart = profileRelay ? PhaseClock() : 0.0;
     if (_relay && !_relay->transfer(_gameQueue, _computeQueue, _presentQueue, _buffers[completed],
                                     bridge, picture, g_opti_frame))
     {
@@ -4447,7 +4451,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     {
         static unsigned samples = 0;
         static double sum = 0, peak = 0;
-        const double ms = PhaseClock() - relayStart;
+        const double ms = PhaseClock() - transferStart;
         sum += ms;
         peak = std::max(peak, ms);
         if (++samples == 120)
