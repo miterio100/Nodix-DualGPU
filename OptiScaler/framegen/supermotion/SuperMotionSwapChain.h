@@ -64,12 +64,15 @@ struct SuperMotionNativeFrameData
 void SuperMotionSetBridgeDepth(ID3D12Resource* depth, UINT width, UINT height, bool inverted);
 void SuperMotionSetBridgeColor(ID3D12Resource* color, UINT width, UINT height); // NODIX r138j
 
+class DualFrameRelay;
 class SuperMotionSwapChain final : public IDXGISwapChain4
 {
   private:
     IDXGISwapChain1* _real = nullptr;
     IDXGISwapChain3* _real3 = nullptr;
     ID3D12Device* _device = nullptr;
+    ID3D12Device* _engineDevice = nullptr;
+    DualFrameRelay* _relay = nullptr;
     ID3D12CommandQueue* _gameQueue = nullptr;
     ID3D12CommandQueue* _computeQueue = nullptr;
     ID3D12CommandQueue* _presentQueue = nullptr;
@@ -111,7 +114,7 @@ class SuperMotionSwapChain final : public IDXGISwapChain4
                          const DXGI_SWAP_CHAIN_DESC1& gameDesc);
     ~SuperMotionSwapChain();
 
-    bool IsReady() const { return _buffers[0] != nullptr && _real3 != nullptr; }
+    bool IsReady() const { return _buffers[0] != nullptr && _real3 != nullptr && (!_relay || _engineReady); }
     IDXGISwapChain1* Real() const { return _real; }
     void SetNativeFrameData(const SuperMotionNativeFrameData& data);
 

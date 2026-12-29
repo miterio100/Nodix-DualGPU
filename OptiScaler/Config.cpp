@@ -263,6 +263,7 @@ bool Config::Reload(std::filesystem::path iniPath)
 
         // SuperMotion
         {
+            DualGpu5080.set_from_config(readBool("DualGPU", "Enabled"));
             SM_Enabled.set_from_config(readBool("SuperMotion", "Enabled"));
             SM_Engine.set_from_config(readInt("SuperMotion", "Engine"));
             SM_Multiplier.set_from_config(readInt("SuperMotion", "Multiplier"));
@@ -1662,6 +1663,7 @@ bool Config::SaveIni()
 
     // SuperMotion
     {
+        ini.SetValue("DualGPU", "Enabled", GetBoolValue(Instance()->DualGpu5080.value_for_config()).c_str());
         ini.SetValue("SuperMotion", "Enabled", GetBoolValue(Instance()->SM_Enabled.value_for_config()).c_str());
         ini.SetValue("SuperMotion", "Engine", GetIntValue(Instance()->SM_Engine.value_for_config()).c_str());
         ini.SetValue("SuperMotion", "Multiplier", GetIntValue(Instance()->SM_Multiplier.value_for_config()).c_str());

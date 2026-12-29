@@ -81,7 +81,12 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
         return false;
     }
 
-    if (!NeuralRendering && Config::Instance()->DlssNrEnabled.value_or_default())
+    // Remote NR runs once, after local SR/RR at SuperMotion Present.
+    // Never silently add NR to the render adapter if the second device fails.
+    if (Config::Instance()->DualGpu5080.value_or_default() && NeuralRendering)
+        RetireNeuralRendering();
+    if (!Config::Instance()->DualGpu5080.value_or_default() && !NeuralRendering &&
+        Config::Instance()->DlssNrEnabled.value_or_default())
         NeuralRendering = std::make_unique<DlssNr_Dx12>("Neural Rendering", Device);
 
     // Hold the inputs shared by NR and SR, not just NR's colour. Restore temporary
@@ -386,6 +391,13 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     }
 
     auto evalResult = EvaluateInternal(InCommandList, InParameters);
+    if (Config::Instance()->DualGpu5080.value_or_default())
+    {
+        static thread_local unsigned localFrames[2]{};
+        if ((localFrames[rayReconstruction ? 1 : 0]++ % 300) == 0)
+            LOG_INFO("[DualGPU] Local {} LUID={:08X} success={}", rayReconstruction ? "RR" : "SR",
+                     Device->GetAdapterLuid().LowPart, !!evalResult);
+    }
 
     UpscalerTime->End(InCommandList);
 

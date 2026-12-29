@@ -1,5 +1,6 @@
 #include <pch.h>
 #include "SuperMotionSwapChain.h"
+#include "DualFrameRelay.h"
 #include "SuperMotionFG_Dx12.h"
 #include "SuperMotionGameSR.h" // NODIX r138k
 #include <Config.h>
@@ -189,6 +190,7 @@ static NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, con
 #include "lf_bloom.inl"
 #include <dlssnr/DlssNr_CompatibilityRuntime.h>
 static void LoopBeat(); // (sm_loop.inl)
+static ID3D12Resource* dualNrMotion = nullptr;
 #include "lf_dlss5.inl"   // NODIX: the engine's DLSS 5 on the picture (DX9 bridge, no upscaler call there)
 #include "lf_show.inl"
 #include "xe_mfg.inl"
@@ -3419,7 +3421,7 @@ static bool NodixDx9Bridge()
 // keeps OptiScaler's own, so the two never run together.)
 static bool EngineDlss5Route(Config* cfg)
 {
-    if (NodixDx9Bridge())
+    if (cfg->DualGpu5080.value_or_default() || NodixDx9Bridge())
         return true;
     return cfg->SM_Tracking.value_or_default() && State::Instance().currentFeature == nullptr;
 }
@@ -3720,6 +3722,17 @@ SuperMotionSwapChain::SuperMotionSwapChain(IDXGISwapChain1* real, ID3D12Device* 
     _computeQueue->AddRef();
     _presentQueue->AddRef();
 
+    if (FAILED(_computeQueue->GetDevice(IID_PPV_ARGS(&_engineDevice)))) return;
+    const LUID a = _device->GetAdapterLuid(), b = _engineDevice->GetAdapterLuid();
+    if (a.LowPart != b.LowPart || a.HighPart != b.HighPart)
+    {
+        _relay = new DualFrameRelay;
+        if (!_relay->init(_device, _engineDevice))
+        {
+            LOG_ERROR("[DualGPU] Shared fence initialization failed");
+            return;
+        }
+    }
     _real->QueryInterface(IID_PPV_ARGS(&_real3));
 
     if (_width == 0 || _height == 0)
@@ -3774,6 +3787,8 @@ SuperMotionSwapChain::~SuperMotionSwapChain()
 {
     DrainAllQueues();
     ShutdownSuperMotionEngine();
+    delete _relay;
+    if (_engineDevice) _engineDevice->Release();
     ReleaseGameBuffers();
 
     if (_copyList != nullptr)
@@ -3870,6 +3885,14 @@ void SuperMotionSwapChain::ReleaseGameBuffers()
 
 void SuperMotionSwapChain::DrainAllQueues()
 {
+    if (_relay)
+    {
+        // D3D12 fences without SHARED_CROSS_ADAPTER cannot span both devices.
+        if (!DualFrameRelay::drain(_gameQueue) || !DualFrameRelay::drain(_computeQueue) ||
+            !DualFrameRelay::drain(_presentQueue))
+            LOG_ERROR("[DualGPU] Queue drain failed");
+        return;
+    }
     if (_device == nullptr)
         return;
 
@@ -3911,13 +3934,14 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
     else if (format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
         bridgeFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 
-    // One-time initialization of lfCore using the game's device and our high-priority queues
-    if (lfCore.device != _device)
+    // The queue owner is the neural adapter in dual mode.
+    if (!_engineDevice) return false;
+    if (lfCore.device != _engineDevice)
     {
         TraceOpen();
         dlssgpreset::Apply(smOpt.dlssg_preset.load());
 
-        lfCore.device = _device;
+        lfCore.device = _engineDevice;
         lfCore.direct_queue = _computeQueue;
         lfCore.show_queue = _presentQueue;
 
@@ -3932,7 +3956,7 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
                 IDXGIFactory4* factory4 = nullptr;
                 if (SUCCEEDED(factory1->QueryInterface(IID_PPV_ARGS(&factory4))))
                 {
-                    if (FAILED(factory4->EnumAdapterByLuid(_device->GetAdapterLuid(), IID_PPV_ARGS(&lfCard.adapter))))
+                    if (FAILED(factory4->EnumAdapterByLuid(_engineDevice->GetAdapterLuid(), IID_PPV_ARGS(&lfCard.adapter))))
                         lfCard.adapter = nullptr;
                     factory4->Release();
                 }
@@ -3947,19 +3971,19 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
 
         for (int i = 0; i < GpuCore::kRing; ++i)
         {
-            if (FAILED(_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&lfCore.allocators[i]))))
+            if (FAILED(_engineDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&lfCore.allocators[i]))))
                 return false;
             lfCore.allocator_mark[i] = 0;
         }
         lfCore.ring_slot = 0;
         g_cmd_carried = false;
 
-        if (FAILED(_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, lfCore.allocators[0], nullptr,
+        if (FAILED(_engineDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, lfCore.allocators[0], nullptr,
                                               IID_PPV_ARGS(&lfCore.cmd))))
             return false;
         lfCore.cmd->Close();
 
-        if (FAILED(_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&lfCore.timeline))))
+        if (FAILED(_engineDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&lfCore.timeline))))
             return false;
         lfCore.timeline_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         lfCore.timeline_value = 0;
@@ -4047,7 +4071,7 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
     bridgeDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     bridgeDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-    if (FAILED(_device->CreateCommittedResource(&vramHeap, D3D12_HEAP_FLAG_NONE, &bridgeDesc,
+    if (FAILED(_engineDevice->CreateCommittedResource(&vramHeap, D3D12_HEAP_FLAG_NONE, &bridgeDesc,
                                                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&lfCap.bridge12))))
     {
         LOG_ERROR("[SuperMotion] Failed to create bridge12 texture");
@@ -4058,7 +4082,7 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
     rgbaDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     rgbaDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-    if (FAILED(_device->CreateCommittedResource(&vramHeap, D3D12_HEAP_FLAG_NONE, &rgbaDesc,
+    if (FAILED(_engineDevice->CreateCommittedResource(&vramHeap, D3D12_HEAP_FLAG_NONE, &rgbaDesc,
                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
                                                 IID_PPV_ARGS(&lfCap.rgba))))
     {
@@ -4379,7 +4403,14 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
 
     // Wait on GPU for the game's rendering + ImGui overlay into _buffers[completed]
     const UINT64 fv = ++_gameFenceVal;
-    if (FAILED(_gameQueue->Signal(_gameFence, fv)) || FAILED(lfCore.direct_queue->Wait(_gameFence, fv)))
+    ID3D12Resource* picture = _buffers[completed];
+    if (_relay && !_relay->transfer(_gameQueue, _computeQueue, _presentQueue, _buffers[completed],
+                                    picture, g_opti_frame))
+    {
+        LOG_ERROR("[DualGPU] Transfer failed at frame {}; refusing foreign resources", fv);
+        return DXGI_ERROR_DEVICE_RESET;
+    }
+    if (FAILED(_gameQueue->Signal(_gameFence, fv)) || (!_relay && FAILED(lfCore.direct_queue->Wait(_gameFence, fv))))
         return _real->Present(SyncInterval, Flags);
 
     // NODIX r105, Low Latency: the game no longer runs ahead of the card. This Present returns at once (the engine's
@@ -4427,18 +4458,18 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         return _real->Present(SyncInterval, Flags);
 
     D3D12_RESOURCE_BARRIER preCopy[2] = {
-        Barrier(_buffers[completed], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        Barrier(picture, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
         Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)
     };
     lfCore.cmd->ResourceBarrier(2, preCopy);
-    lfCore.cmd->CopyResource(lfCap.bridge12, _buffers[completed]);
+    lfCore.cmd->CopyResource(lfCap.bridge12, picture);
     D3D12_RESOURCE_BARRIER postCopy[2] = {
-        Barrier(_buffers[completed], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
+        Barrier(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
         Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
     };
     lfCore.cmd->ResourceBarrier(2, postCopy);
     // NODIX r138j: the game's own frame, when the bridge handed it for this Present (DLSS 5 works on it)
-    const bool nativeFrame = TakeBridgeColor(_device);
+    const bool nativeFrame = !_relay && TakeBridgeColor(_device);
     CmdCarry();
 
     LARGE_INTEGER qpc {}, freq {};
@@ -4522,7 +4553,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     // it on or off, or moving its resolution, takes effect at once.
     SyncDlss5ForEngine(Config::Instance());
     // NODIX r138k: an old game's own frame enlarged by the upscaler picked for it (only with the game's frame here)
-    g_game_sr_kind = std::clamp(Config::Instance()->SM_GameUpscaler.value_or_default(), 0, 3);
+    g_game_sr_kind = _relay ? 0 : std::clamp(Config::Instance()->SM_GameUpscaler.value_or_default(), 0, 3);
     if (Dlss5Wanted() || (g_game_sr_kind > 0 && nativeFrame && g_native_copy != nullptr))
     {
         // NODIX r137: this frame's depth from the game (in a DX9 game, the bridge's) goes to DLSS 5 too.
@@ -4539,7 +4570,12 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         g_dlss5_native = {};
         if (nativeFrame && g_native_copy != nullptr)
             g_dlss5_native = { g_native_copy, g_native_copy_w, g_native_copy_h, g_native_copy_format };
-        Dlss5Run(g_inproc_pipe, restart, false, !generating);
+        dualNrMotion = _relay ? _relay->nrMotion : nullptr;
+        const bool nrOk = Dlss5Run(g_inproc_pipe, restart, false, !generating);
+        dualNrMotion = nullptr;
+        if (_relay && (g_inproc_real_count % 300 == 0 || (!nrOk && g_inproc_real_count % 60 == 0)))
+            LOG_INFO("[DualGPU] 5080 Dlss5Run={} nativeMV={} FG requested={} failed={}",
+                     nrOk, nativeMVs, generating, !!g_fg.failed);
         g_dlss5_depth = {};
         g_dlss5_native = {};
     }
@@ -4594,6 +4630,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::ResizeBuffers(UINT BufferCount, 
     DrainAllQueues();
     CloseFgResources();
     CmdDrain();
+    if (_relay) _relay->reset();
     ReleaseGameBuffers();
 
     if (BufferCount != 0)

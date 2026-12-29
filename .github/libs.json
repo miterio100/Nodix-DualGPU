@@ -1,0 +1,66 @@
+[
+  {
+    "path": "OptiScaler/library/d3dx/d3dx11.lib",
+    "sha": "92a666facb0fe79014282f2d53279697ee2d9152"
+  },
+  {
+    "path": "OptiScaler/library/detours/detours.lib",
+    "sha": "d4891330565929841038155b5e97f8fcb8a261f7"
+  },
+  {
+    "path": "OptiScaler/library/fsr2/ffx_fsr2_api_dx11_x64.lib",
+    "sha": "1bc51b5c235944913b2bbcf38ca412b5d1cee3d4"
+  },
+  {
+    "path": "OptiScaler/library/fsr2/ffx_fsr2_api_dx12_x64.lib",
+    "sha": "b56baac176981978e742d97eca73d25a447bfcb2"
+  },
+  {
+    "path": "OptiScaler/library/fsr2/ffx_fsr2_api_vk_x64.lib",
+    "sha": "86cfcf94c8fab72ee081bb27b29959064e15f327"
+  },
+  {
+    "path": "OptiScaler/library/fsr2/ffx_fsr2_api_x64.lib",
+    "sha": "41e2be4fa36b0b2aa9ef75447821873e9ce61a5a"
+  },
+  {
+    "path": "OptiScaler/library/fsr2_212/ffx_fsr2_212_api_dx12_x64.lib",
+    "sha": "e30c7f2bb3defc6674421f06cc7f149d1749351c"
+  },
+  {
+    "path": "OptiScaler/library/fsr2_212/ffx_fsr2_212_api_vk_x64.lib",
+    "sha": "4919e98cd09bfdadbe786b3a42f7ae0aab3da48f"
+  },
+  {
+    "path": "OptiScaler/library/fsr2_212/ffx_fsr2_212_api_x64.lib",
+    "sha": "2ac3a09191c2f52dd74e172bb7f44a32cd9ecccf"
+  },
+  {
+    "path": "OptiScaler/library/fsr31/ffx_backend_dx11_x64.lib",
+    "sha": "1c296f1b9755b9c2d681869a21bc1a6385b2dfa2"
+  },
+  {
+    "path": "OptiScaler/library/fsr31/ffx_frameinterpolation_x64.lib",
+    "sha": "58215259c75251d1c486d19595d362cdc8aa237d"
+  },
+  {
+    "path": "OptiScaler/library/fsr31/ffx_fsr3_x64.lib",
+    "sha": "e8d956618cd2fabe79d539eff220996bdc144a58"
+  },
+  {
+    "path": "OptiScaler/library/fsr31/ffx_fsr3upscaler_x64.lib",
+    "sha": "4f95e347c1c602889d0c483f8765e6c955b61a2a"
+  },
+  {
+    "path": "OptiScaler/library/fsr31/ffx_opticalflow_x64.lib",
+    "sha": "1aba2f43727fc1db6a8b5d7c73c724efdd13fa74"
+  },
+  {
+    "path": "OptiScaler/library/vulkan/vulkan-1.lib",
+    "sha": "9d7668ddc14f80d05dd027e92ad5737fa01c9c24"
+  },
+  {
+    "path": "external/freetype/freetype.lib",
+    "sha": "70c3fd859c6e6864c9b3452da1542dcaf7ac1f72"
+  }
+]

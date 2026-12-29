@@ -1,0 +1,48 @@
+# DualGPU 4090 + 5080 (experimental D3D12 fork)
+
+Base: NODIX OptiScaler 597ed2d. Use the included OptiScaler.ini with this build.
+No ReShade, NeuralBridge or separate worker process is required. The game must use
+the 4090. This profile expects one RTX 5080, preferably driving the monitor.
+
+## Setup
+
+Back up existing proxy files and INI. Use a clean offline D3D12 installation.
+Load OptiScaler.dll as a single proxy supported by the game, e.g. dxgi.dll.
+Do not overwrite a ReShade proxy or stack two proxies with the same name.
+Use your existing compatible NVIDIA runtime files. In particular, make
+nvngx_dlssnr.dll visible beside the game or OptiScaler. DLSS-G also needs a
+compatible NVIDIA runtime. The workflow does not redistribute these DLLs.
+
+Keep game DLSS enabled and request RR in-game where supported. Disable the
+game's own frame generation and separate NR integrations to avoid double work.
+The supplied profile selects DLSS SR and DLSSD for RR requests, SuperMotion
+Engine 4 (DLSS-G) at 2x and DLSS NR at full working resolution with one pass.
+RR can replace SR in a given evaluation. The profile does not force a game
+to submit RR inputs. Switch [DualGPU] Enabled=false and restart to return to
+the original single-device paths. The remaining quality settings still apply.
+
+## Validation
+
+Check OptiScaler and SuperMotion diagnostic logs for [DualGPU]. The device
+selection message is a request, not proof of successful execution. Compare
+the local SR/RR LUID against the DLSS-NR and DLSS-G evaluate LUIDs and
+check NGX return codes (1 = success). Check depth and motion flags. An
+estimated motion fallback, failed NGX feature or alternate generator must
+not count as a successful native-vector DLSS test. Verify actual displayed
+frame counts separately from evaluations and compare identical scenes.
+
+## Transport and limitations
+
+Three reusable slots, a shared cross-adapter fence and local completion fences.
+The game queue snapshots its virtual backbuffer and tagged resources into
+a shared buffer. The 5080 waits on GPU, copies to local textures and runs
+SuperMotion on its direct and display queues. Color includes game UI. NR can
+consume resampled RG16F/RG32F non-jittered vectors at full output size.
+Otherwise it uses its existing estimator. FG receives original motion, depth,
+optional HUD-less and UI resources. Input is limited to single-sample 2D
+textures. Depth must be converted to a readable texture by SuperMotion.
+Device selection and cross-adapter initialization can fail. A failed relay
+during Present requires restart. Early device creation depends on intercepting
+D3D12 creation in time. NGX still shares one process. Driver platform errors,
+HDR, resize, performance and application compatibility require hardware testing.
+No game files, credentials or proprietary NVIDIA runtime DLLs are bundled.

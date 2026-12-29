@@ -2014,7 +2014,13 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     }
 
     ID3D12Resource *nr_color = small_nr ? dlss5::g.net_in : dlss5::g.source_copy;
-    ID3D12Resource *mv_tex   = dlss5::PrepareDlss5Motion(nr_color, reset, from_source_copy);
+    // Only use pixel-space vectors when the model consumes the full output.
+    // A gap must not reuse the estimator's history from an older frame.
+    const bool nativeMotion = dualNrMotion && !from_source_copy &&
+        dualNrMotion->GetDesc().Width == nw && dualNrMotion->GetDesc().Height == nh;
+    if (nativeMotion) dlss5::g.mv_have_prev = false;
+    ID3D12Resource *mv_tex = nativeMotion ? dualNrMotion :
+        dlss5::PrepareDlss5Motion(nr_color, reset, from_source_copy);
     ID3D12Resource *nr_result = small_nr ? dlss5::g.net_out : (need_detail ? dlss5::g.raw : dlss5::g.result);
 
     if (nr) // NODIX r138k: DLSS 5 itself (with only the upscaler asked, the network's input goes on as it is)
@@ -2107,6 +2113,9 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         return false;
     }
 
+    static unsigned dualNrChecks = 0;
+    if ((dualNrChecks++ % 300) == 0)
+        Trace("[DualGPU] DLSS-NR LUID=%08X result=%08X native motion=%d depth=%d", (unsigned)lfCore.device->GetAdapterLuid().LowPart, (unsigned)status, (int)nativeMotion, depth_tex != nullptr);
     if (!NVSDK_NGX_FAILED(status) && passes > 1 && dlss5::g.scratch)
     {
         for (UINT i = 0; i + 1 < passes && dlss5::g.extras[i]; ++i)

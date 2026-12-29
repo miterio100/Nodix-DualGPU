@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "Early5080.h"
 #include "SuperMotionFG_Dx12.h"
 #include <Config.h>
 #include <State.h>
@@ -398,7 +399,48 @@ bool SuperMotionFG_Dx12::CreateSwapchain1Internal(IDXGIFactory* factory, ID3D12C
     _gameCommandQueue = queue;
     _hwnd = hwnd;
 
-    if (!CreateQueues(device))
+    // Keep the game's virtual backbuffers and tagged resources on the game
+    // adapter. Only the real swap chain and SuperMotion queues move.
+    Microsoft::WRL::ComPtr<ID3D12Device> secondary;
+    if (Config::Instance()->DualGpu5080.value_or_default())
+    {
+        ScopedSkipSpoofingThread realNames{};
+        const LUID render = device->GetAdapterLuid();
+        bool render4090 = false;
+        for (UINT i=0;; ++i)
+        {
+            Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+            if (FAILED(factory2->EnumAdapters1(i, &adapter))) break;
+            DXGI_ADAPTER_DESC1 d{};
+            if (FAILED(adapter->GetDesc1(&d)) || d.VendorId != 0x10de) continue;
+            if (render.LowPart == d.AdapterLuid.LowPart && render.HighPart == d.AdapterLuid.HighPart)
+            {
+                render4090 = wcsstr(d.Description,L"RTX 4090") != nullptr;
+                continue;
+            }
+            if (!secondary && wcsstr(d.Description,L"RTX 5080"))
+            {
+                secondary=Dual5080::take(d.AdapterLuid);
+                if (secondary) continue;
+                auto create = D3d12Proxy::D3D12CreateDevice_();
+                if (create)
+                {
+                    HRESULT made = create(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&secondary));
+                    if (FAILED(made)) LOG_ERROR("[DualGPU] 5080 device failed {:08X}", (UINT)made);
+                }
+            }
+        }
+        if (!render4090 || !secondary)
+        {
+            LOG_ERROR("[DualGPU] Required 4090 render device and distinct 5080 unavailable; declining SuperMotion");
+            device->Release();
+            return false;
+        }
+        ReleaseQueues();
+        LOG_INFO("[DualGPU] 4090 LUID {:08X} -> 5080 LUID {:08X} (NR, FG, display)",
+                 render.LowPart, secondary->GetAdapterLuid().LowPart);
+    }
+    if (!CreateQueues(secondary ? secondary.Get() : device))
     {
         device->Release();
         return false;

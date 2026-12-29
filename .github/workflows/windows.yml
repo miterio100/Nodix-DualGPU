@@ -1,0 +1,54 @@
+name: DualGPU D3D12 x64
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[17.0,18.0)'
+          msbuild-architecture: x64
+      - name: Restore upstream dependencies and pinned linker libraries
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          ./get-dependencies.ps1
+          function Get-PinnedLibrary($url, $file, $hash) {
+            New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
+            Invoke-WebRequest -Uri $url -OutFile $file -MaximumRetryCount 3
+            if ((git hash-object --no-filters "$file") -ne $hash) { throw "Unexpected bytes in $file" }
+          }
+          $base = "https://raw.githubusercontent.com/optiscaler/OptiScaler/2683a00dfa792342c3c3019cd5473e36b665252d"
+          foreach ($lib in (Get-Content .github/libs.json -Raw | ConvertFrom-Json)) {
+            Get-PinnedLibrary "$base/$($lib.path)" $lib.path $lib.sha
+          }
+          Get-PinnedLibrary "https://raw.githubusercontent.com/NVIDIA/DLSS/a291cc7d2cc642a51566f3dfd5376f635cd1b284/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib" "OptiScaler/library/detours/nvsdk_ngx_d.lib" "6887933ffaadf9453a1b0dba25144438ee5e4567"
+      - name: Compile Release x64
+        shell: cmd
+        run: msbuild OptiScaler.sln /m:2 /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:PostBuildEventUseInBuild=false /v:minimal
+        env:
+          CL: /MP3 /bigobj /utf-8
+      - name: Bundle DLL and profile
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem . -Recurse -File -Filter OptiScaler.dll | Where-Object FullName -Match 'Release' | Select-Object -First 1
+          if (!$dll) { throw "Missing Release DLL" }
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item $dll.FullName package/OptiScaler.dll
+          Copy-Item OptiScaler.ini,LICENSE,THIRD_PARTY.md,DUALGPU.md package/
+          Get-FileHash package/OptiScaler.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DualGPU-4090-5080-x64-${{ github.run_number }}
+          path: package/
+          retention-days: 7
+          if-no-files-found: error

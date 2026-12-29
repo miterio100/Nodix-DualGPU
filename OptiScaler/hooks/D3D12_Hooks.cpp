@@ -4,6 +4,7 @@
 
 #include <Util.h>
 #include <Config.h>
+#include <framegen/supermotion/Early5080.h>
 
 #include <magic_enum.hpp>
 
@@ -1396,6 +1397,9 @@ static HRESULT hkD3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Minimum
         debugController->Release();
     }
 #endif
+    if (ppDevice && MinimumFeatureLevel != D3D_FEATURE_LEVEL_1_0_CORE &&
+        Config::Instance()->DualGpu5080.value_or_default())
+        Dual5080::prime(o_D3D12CreateDevice);
     IdentifyGpu::updateD3d12Capabilities(o_D3D12CreateDevice);
 
     DXGI_ADAPTER_DESC desc {};

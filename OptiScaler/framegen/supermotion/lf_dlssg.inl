@@ -2927,6 +2927,9 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
         auto out_pre = Barrier(g_fg.output[index].get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         lfCore.cmd->ResourceBarrier(1, &out_pre);
         const auto result = NGX_D3D12_EVALUATE_DLSSG(lfCore.cmd, g_fg.feature, p, &ep, &opt);
+        static unsigned dualFgChecks = 0;
+        if ((dualFgChecks++ % 300) == 0)
+            Trace("[DualGPU] DLSS-G EvaluateFeature LUID=%08X result=%08X", (unsigned)lfCore.device->GetAdapterLuid().LowPart, (unsigned)result);
         auto disable_pre = Barrier(g_fg.disable.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         lfCore.cmd->ResourceBarrier(1, &disable_pre);
         lfCore.cmd->CopyBufferRegion(g_fg.disable_readback.get(), index * 4, g_fg.disable.get(), 0, 4);

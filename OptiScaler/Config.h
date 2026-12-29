@@ -905,6 +905,7 @@ class Config
     CustomOptional<int> FGFlipMeterInterpolationCount { 1 };
 
     // NODIX Super Motion (MFG SUPER MOTION In-Process Engine)
+    CustomOptional<bool> DualGpu5080 { false };
     CustomOptional<bool> SM_Enabled { true }; // kept for old ini files only: on/off is FGEnabled
     CustomOptional<int> SM_Engine { 0 };           // 0=SMFG 1.3, 1=Triangle Mesh 3DRS, 2=SMAI Net, 3=RIFE 4.25, 4=DLSS MFG, 5=XeSS MFG
     CustomOptional<int> SM_Multiplier { 2 };       // 2..6 (x2..x6)
