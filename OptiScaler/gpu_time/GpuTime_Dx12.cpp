@@ -112,6 +112,7 @@ std::optional<double> GpuTime_Dx12::ReadGpuTime(ID3D12CommandQueue* commandQueue
             return elapsedTimeMs;
         }
 
+        _lastStart = startTime;
         elapsedTimeMs = (endTime - startTime) / static_cast<double>(gpuFrequency) * 1000.0;
     }
     else

@@ -5,6 +5,8 @@ param(
     [string[]]$Profile = @("Copy"),
     [ValidateSet("Control","Motion","Depth","Batch","Layout","Timing","Combined")]
     [string[]]$Producer,
+    [ValidateSet("Control","Depth16","Motion24","Color","Overlap","PreDLSS","Combined")]
+    [string[]]$Transport,
     [switch]$TripleNR,
     [switch]$TripleFG,
     [string]$GameArguments = ""
@@ -17,6 +19,15 @@ if ($Profile.Count -gt 1 -and ($Profile -contains "Base" -or $Profile -contains 
 }
 if (($TripleNR -or $TripleFG) -and $Profile -notcontains "All" -and $Profile -notcontains "Copy") {
     throw "Use Copy or All for the triple buffering profiles."
+}
+if ($Transport) {
+    if ($Producer -or $Profile.Count -ne 1 -or $Profile[0] -ne "Copy" -or $TripleNR) {
+        throw "Transport requires Copy, double NR and no Producer preset."
+    }
+    if ($Transport.Count -gt 1 -and ($Transport -contains "Control" -or $Transport -contains "Combined")) {
+        throw "Use Control or Combined alone."
+    }
+    $TripleFG = $true
 }
 if ($Producer) {
     if ($Profile.Count -ne 1 -or $Profile[0] -ne "Copy" -or $TripleNR) { throw "Producer requires Copy and double NR." }
@@ -40,6 +51,12 @@ $producerFlags = @{ Motion="NODIX_DIRECT_MV"; Depth="NODIX_PACK_DEPTH"; Batch="N
 foreach ($key in $producerFlags.Keys) {
     $active = $Producer -contains "Combined" -or $Producer -contains $key
     $start.EnvironmentVariables[$producerFlags[$key]] = if ($active) { "1" } else { "0" }
+}
+$transportFlags = @{ Depth16="NODIX_WIRE_Z16"; Motion24="NODIX_WIRE_MV24"; Color="NODIX_WIRE_COLOR"
+    Overlap="NODIX_QUEUE_OVERLAP"; PreDLSS="NODIX_PRE_DLSS" }
+foreach ($key in $transportFlags.Keys) {
+    $active = $Transport -contains "Combined" -or $Transport -contains $key
+    $start.EnvironmentVariables[$transportFlags[$key]] = if ($active) { "1" } else { "0" }
 }
 foreach ($key in $fixed.Keys) { $start.EnvironmentVariables[$key] = [string]$fixed[$key] }
 foreach ($key in $flags.Keys) {

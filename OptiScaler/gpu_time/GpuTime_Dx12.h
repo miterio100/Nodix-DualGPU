@@ -12,11 +12,13 @@ class GpuTime_Dx12
 
     int _currentFrameIndex = 0;
     bool _init = false;
+    UINT64 _lastStart = 0;
 
   public:
     GpuTime_Dx12(ID3D12Device* device);
     ~GpuTime_Dx12();
 
+    UINT64 LastStart() const { return _lastStart; }
     void Start(ID3D12GraphicsCommandList* cmdList);
     void End(ID3D12GraphicsCommandList* cmdList);
 

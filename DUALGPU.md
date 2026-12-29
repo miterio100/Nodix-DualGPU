@@ -201,3 +201,35 @@ game queue, supported single-sample textures, no HUDless/UI lanes and no
 outstanding UI or SC submission. Packed depth targets Darner format 19.
 Other layouts retain the original capture path. Verify motion, resets,
 depth, image quality, and timing with identical scenes before adopting.
+
+## Transfer experiments (4090 to 5080)
+
+    .\Test-DualGPU.ps1 -Executable $game -Transport Control
+    .\Test-DualGPU.ps1 -Executable $game -Transport Motion24,Depth16
+    .\Test-DualGPU.ps1 -Executable $game -Transport Combined
+
+Use the same -GameArguments as before. Seven runs: Control, Depth16,
+Motion24, Color, Overlap, PreDLSS, Combined. All pin COPY, triple FG,
+double NR, batched async luminance and eight allocators. The new switches
+default off. Combined includes the two probes and their overhead.
+
+* NODIX_WIRE_Z16: binary16 transfer, reconstructed as R32_FLOAT. Check distant
+  geometry, thin objects and disocclusions for precision loss.
+* NODIX_WIRE_MV24: each binary16 component retains sign, exponent and six
+  fraction bits. Check fast turns, hair and reflections. This is lossy.
+* NODIX_WIRE_COLOR: integer byte-plane packing. Keep the high byte once for
+  a uniform frame, otherwise send the whole high-byte plane via predicated
+  DIRECT copy. The prefix always travels on COPY. COPY timestamps exclude
+  the optional DIRECT tail. Sampled wire size includes both.
+* NODIX_QUEUE_OVERLAP: calibrate DIRECT and COPY clocks against QPC. Report
+  the overlap with the next between-send interval and the COPY tail beyond
+  it. Intervals include idle time and cannot prove simultaneous execution.
+* NODIX_PRE_DLSS: match the first observed DIRECT DLSS/RR GPU start in each
+  between-send interval. Includes queue idle time and any work since the
+  previous send. Check sample counts. Missing matches report -1.
+
+Check wire active in OptiScaler.log. The codec needs supported 32-bit color,
+RG16F motion and R32F depth, widths divisible by four and no extra HUD/UI
+lanes. Other layouts and unsupported pipelines use the original path.
+Keep timings and visual checks separate. Extra compute passes and local
+buffers can outweigh traffic savings. Revert with -Transport Control.

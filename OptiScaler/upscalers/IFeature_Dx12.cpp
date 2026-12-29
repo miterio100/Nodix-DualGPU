@@ -1,4 +1,5 @@
 #include <pch.h>
+#include "../framegen/supermotion/RelayTimeline.h"
 
 #include <functional>
 #include <vector>
@@ -470,11 +471,19 @@ std::optional<double> IFeature_Dx12::ReadUpscalerTime(void* commandQueueVoid)
     ID3D12CommandQueue* commandQueue = (ID3D12CommandQueue*) commandQueueVoid;
 
     lastUpscalerTime = UpscalerTime->ReadGpuTime(commandQueue);
+    static const bool preDlss = [] {
+        char v[2]{};
+        return GetEnvironmentVariableA("NODIX_PRE_DLSS",v,sizeof(v))==1 && v[0]=='1';
+    }();
+    if (preDlss && lastUpscalerTime && Config::Instance()->DualGpu5080.value_or_default() &&
+        (GetUpscalerType()==Upscaler::DLSS || GetUpscalerType()==Upscaler::DLSSD) &&
+        commandQueue->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT)
+        RelayTimeline::publish(UpscalerTime->LastStart());
     static const bool report4090 = [] {
         char flag[2]{};
         return GetEnvironmentVariableA("NODIX_4090_TIMING",flag,sizeof(flag))==1 && flag[0]=='1';
     }();
-    if (report4090 && lastUpscalerTime && Config::Instance()->DualGpu5080.value_or_default())
+    if ((preDlss || report4090) && lastUpscalerTime && Config::Instance()->DualGpu5080.value_or_default())
     {
         static thread_local double totalMs=0;
         static thread_local unsigned validSamples=0;

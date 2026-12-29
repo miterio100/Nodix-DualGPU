@@ -32,6 +32,20 @@ jobs:
             Get-PinnedLibrary "$base/$($lib.path)" $lib.path $lib.sha
           }
           Get-PinnedLibrary "https://raw.githubusercontent.com/NVIDIA/DLSS/a291cc7d2cc642a51566f3dfd5376f635cd1b284/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib" "OptiScaler/library/detours/nvsdk_ngx_d.lib" "6887933ffaadf9453a1b0dba25144438ee5e4567"
+      - name: Validate transport shaders
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw "Windows SDK fxc missing" }
+          $header = Get-Content OptiScaler/framegen/supermotion/Wire4090.h -Raw
+          $shader = [regex]::Match($header, '(?s)shader\[\]=R"\((.*?)\)";')
+          if (!$shader.Success) { throw "Missing transport shader" }
+          $path = Join-Path $env:RUNNER_TEMP 'wire.hlsl'
+          $shader.Groups[1].Value | Set-Content $path -Encoding ascii
+          & $fxc.FullName /T cs_5_0 /E main /Fo "$path.enc" $path
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $fxc.FullName /T cs_5_0 /E main /D DECODE=1 /Fo "$path.dec" $path
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Compile Release x64
         shell: cmd
         run: msbuild OptiScaler.sln /m:2 /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:PostBuildEventUseInBuild=false /v:minimal
