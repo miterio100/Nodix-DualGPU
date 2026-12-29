@@ -377,7 +377,7 @@ static int FgMadeFor(unsigned index, unsigned count, unsigned made)
 // picture's size (30). Now the pair's work is taken up when the next pair is
 // about to be recorded (FgCollect): the next frame is captured, and its small
 // luma read and judged, while the card makes the frames in between of this
-// one. Dual GPU DLSS-G can opt into a second bank for the preceding pair.
+// one. Dual GPU DLSS-G can opt into two or three independent submission banks.
 //
 // Not with a motion field of the engine's handed to the generator: the
 // optical flow has a queue of its own, and what it writes for the next frame
@@ -450,9 +450,9 @@ static unsigned FgDrawAhead(bool reading_back, unsigned between)
 // Only the in-process dual adapter path sets this around ShowPassThrough.
 // The presenter owns the decision readback once the pair is published.
 static thread_local bool dualFgInput = false;
-static void FgSwapCostBank();
+static void FgSwapCostBank(unsigned index);
 static void FgReleaseCostBanks();
-static struct FgSecondBank
+struct FgSpareBank
 {
     FgPending pending;
     NVSDK_NGX_Parameter *params = nullptr;
@@ -460,14 +460,14 @@ static struct FgSecondBank
     winrt::com_ptr<ID3D12Resource> countBack;
     bool counted = false, ready = false, failed = false;
 
-    void flip()
+    void flip(unsigned index)
     {
         std::swap(pending, g_fg_pending);
         std::swap(params, g_fg.params);
         std::swap(stillHeap, g_fg_still.heap);
         std::swap(countBack, g_fg_still.count_back);
         std::swap(counted, g_fg_still.counted);
-        FgSwapCostBank();
+        FgSwapCostBank(index);
     }
 
     void release()
@@ -478,14 +478,9 @@ static struct FgSecondBank
         countBack = nullptr;
         pending = {};
         counted = ready = failed = false;
-        for (auto &slot : g_fg.slots)
-        {
-            slot.asyncDecision = false;
-            slot.decision = nullptr;
-        }
     }
 
-    bool ensure()
+    bool ensure(bool allocateDecisions)
     {
         if (ready || failed) return ready;
         failed = true;
@@ -502,14 +497,54 @@ static struct FgSecondBank
         if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&params)) || !params ||
             FAILED(lfCore.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(stillHeap.put()))) ||
             !clone(g_fg_still.count_back.get(), countBack)) return false;
-        for (auto &slot : g_fg.slots)
-            if (!clone(g_fg.disable_readback.get(), slot.decision)) return false;
+        // Decisions belong to presenter slots, not submission banks.
+        if (allocateDecisions)
+            for (auto &slot : g_fg.slots)
+                if (!clone(g_fg.disable_readback.get(), slot.decision)) return false;
         failed = false;
         ready = true;
-        Trace("[DualGPU] FG two banks ready, per-pair NGX decisions");
         return true;
     }
-} g_fg_second;
+};
+
+static struct FgBankRing
+{
+    FgSpareBank banks[2];
+    unsigned next = 0, count = 0;
+
+    bool ensure()
+    {
+        if (count) return true;
+        if (!banks[0].ensure(true)) return false;
+        const bool triple = DualFrameRelay::enabled("NODIX_TRIPLE_FG");
+        count = triple && banks[1].ensure(false) ? 2u : 1u;
+        if (triple && count == 1) {
+            banks[1].release();
+            Trace("[DualGPU] FG third bank unavailable, using two");
+        }
+        Trace("[DualGPU] FG banks=%u, per-pair NGX decisions", count+1);
+        return true;
+    }
+
+    UINT64 previousMark() const { return count ? banks[(next+count-1)%count].pending.mark : 0; }
+
+    void advance()
+    {
+        banks[next].flip(next);
+        next = (next+1)%count;
+    }
+
+    void release()
+    {
+        for (auto& bank : banks) bank.release();
+        next = count = 0;
+        for (auto &slot : g_fg.slots)
+        {
+            slot.asyncDecision = false;
+            slot.decision = nullptr;
+        }
+    }
+} fgBanks;
 
 // Called by the presenter while the slot is exclusively in state 3.
 // With normal drawing the pair fence has already passed. Never map early.
@@ -565,14 +600,18 @@ static bool FgRetireBank()
     return true;
 }
 
-// The active bank is the oldest after a flip. Resize, reset, fallback
-// and shutdown retire both banks before any resource is repurposed.
+// Drain oldest first, including partially filled rings after reset.
 static bool FgCollect()
 {
     if (!FgRetireBank()) return false;
-    if (!g_fg_second.pending.mark) return true;
-    g_fg_second.flip();
-    return FgRetireBank();
+    for (unsigned i=0; i<fgBanks.count; ++i)
+    {
+        const unsigned index = (fgBanks.next+i)%fgBanks.count;
+        if (!fgBanks.banks[index].pending.mark) continue;
+        fgBanks.banks[index].flip(index);
+        if (!FgRetireBank()) return false;
+    }
+    return true;
 }
 
 // When a pair's work was done, to the presenter (it paces by it): the card
@@ -675,7 +714,7 @@ static void CloseFgResources()
     CmdCarryFlush();
     StopFgPresentation();
     if (g_fg.feature) { g_fg.release(g_fg.feature); g_fg.feature = nullptr; }
-    g_fg_second.release();
+    fgBanks.release();
     FgReleaseCostBanks();
     // XeSS MFG: the library's swap chain goes before the pictures its frames were copied into.
     if (XeSelected()) XeClose();
@@ -2191,14 +2230,14 @@ static struct FgCost
     double long_sums[kMarks] = {};
     unsigned long_pairs = 0, told = 0;
     ULONGLONG long_since = 0;
-} g_fg_cost, g_fg_cost_other;
+} g_fg_cost, g_fg_cost_other[2];
 
 // Query targets and labels belong to the submitted list. Keep the rolling
-// timing sums common to both banks so the reporting window stays unchanged.
-static void FgSwapCostBank()
+// timing sums common to all banks so the reporting window stays unchanged.
+static void FgSwapCostBank(unsigned index)
 {
     auto &a = g_fg_cost;
-    auto &b = g_fg_cost_other;
+    auto &b = g_fg_cost_other[index];
     std::swap(a.heap, b.heap);
     std::swap(a.readback, b.readback);
     std::swap(a.used, b.used);
@@ -2210,7 +2249,7 @@ static void FgSwapCostBank()
 
 static void FgReleaseCostBanks()
 {
-    for (auto *c : {&g_fg_cost, &g_fg_cost_other})
+    for (auto *c : {&g_fg_cost, &g_fg_cost_other[0], &g_fg_cost_other[1]})
     {
         if (c->heap) c->heap->Release();
         if (c->readback) c->readback->Release();
@@ -2803,15 +2842,16 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     const std::shared_ptr<FgReal> before = interpolate ? g_fg.latest : nullptr;
     // All GPU-only scratch stays ordered on the same direct queue. The
     // output textures already rotate through the presenter's four slots.
-    static const bool requestAsync = DualFrameRelay::enabled("NODIX_ASYNC_FG");
+    static const bool requestAsync = DualFrameRelay::enabled("NODIX_ASYNC_FG") || DualFrameRelay::enabled("NODIX_TRIPLE_FG");
     const bool asyncFg = requestAsync && dualFgInput && FgPipelined() && NgxSelected() &&
                          !FgXessTensor() && !real->low && evaluated == 1 && count == 1 &&
-                         !restart && before && !smOpt.hud_ai.load() && g_fg_second.ensure();
+                         !restart && before && !smOpt.hud_ai.load() && fgBanks.ensure();
     if (dualMeasuring && asyncFg)
     {
         const UINT64 done = lfCore.timeline->GetCompletedValue();
         dualSample.fgDouble = true;
-        dualSample.fgPending = g_fg_second.pending.mark > done;
+        dualSample.fgTriple = fgBanks.count == 2;
+        dualSample.fgPending = fgBanks.previousMark() > done;
         dualSample.fgReuseWait = g_fg_pending.mark > done;
     }
     if (!(asyncFg ? FgRetireBank() : FgCollect())) { g_fg.failed = true; CloseFgResources(); return false; }
@@ -3308,7 +3348,7 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     g_fg_pending.slot = slot;
     g_fg_pending.sequence = g_fg.sequence;
     g_fg_pending.evaluated = asyncFg ? 0u : evaluated;
-    if (asyncFg) g_fg_second.flip();
+    if (asyncFg) fgBanks.advance();
     // SM_DIAG=1: how long the pair waits for the optical flow, and then for
     // the card to run the generator.
     if (!FgPipelined() && FgCostDiag())

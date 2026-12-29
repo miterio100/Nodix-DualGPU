@@ -136,7 +136,7 @@ the child process environment. Close the previous session before launching again
 Use Base, Split, Luma, Copy, P95, Adaptive, All for the seven comparisons.
 The helper pins 8 allocators, async NR/FG, batched async luma and diagnostics.
 Keep native motion/depth, Low Latency on, fixed FG x2, QueueTarget 1 and
-Ultra Smooth off. All five flags default off and are read at startup.
+Ultra Smooth off. COPY defaults on for dual GPU. The helper explicitly sets each flag at startup.
 
 | Profile | Environment variable set to 1 | Effect |
 |---|---|---|
@@ -151,3 +151,27 @@ sendOnly frequency, luma waits, missing frames and output cadence. DIRECT
 timestamps exclude the separate COPY queue. The gate can move across the
 capture stamp, so include pre-capture time when comparing latency. Do not
 add gate time twice. Measure identical 10 second windows after warmup.
+
+## Independent NR and FG ring depth
+
+For a four-way comparison, keep COPY on, eight allocators, async NR/FG,
+batched deferred luma and the same fixed 2x settings. Run one at a time:
+
+    .\Test-DualGPU.ps1 -Executable $game -Profile Copy
+    .\Test-DualGPU.ps1 -Executable $game -Profile Copy -TripleNR
+    .\Test-DualGPU.ps1 -Executable $game -Profile Copy -TripleFG
+    .\Test-DualGPU.ps1 -Executable $game -Profile Copy -TripleNR -TripleFG
+
+Set $game to the game executable path and supply -GameArguments if needed.
+Use All instead of Copy across all four runs to reproduce the five-switch
+stress case. All keeps the previous five options, with NR and FG depth
+controlled independently. Base still explicitly turns COPY off.
+
+NODIX_TRIPLE_NR=1 or NODIX_TRIPLE_FG=1 implies async for that feature.
+Both default to 0. NODIX_COPY_QUEUE=0 restores DIRECT transfers.
+A third bank changes resource reuse, not the frame generation multiplier.
+Check the active bank count, triple buffered frames per 120, slot waits,
+prevNR/prevFG and pre-capture latency. The historical double buffered
+counters include all async frames. The new counters count the triple subset.
+Resets or unsupported paths drain pending work. A failed third allocation
+falls back to double buffering. Confirm COPY actually initialized in the log.

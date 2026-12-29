@@ -263,7 +263,10 @@ public:
         game=src; neural=dst;
         if (enabled("NODIX_SPLIT_FENCES") &&
             RELAY_FAILED(src->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&rendered)))) return false;
-        if (enabled("NODIX_COPY_QUEUE")) {
+        // COPY is the dual-GPU default. Explicit 0 keeps the direct control path.
+        char copyFlag[2]{};
+        if (GetEnvironmentVariableA("NODIX_COPY_QUEUE", copyFlag, sizeof(copyFlag)) == 0 ||
+            enabled("NODIX_COPY_QUEUE")) {
             D3D12_COMMAND_QUEUE_DESC d{}; d.Type=D3D12_COMMAND_LIST_TYPE_COPY;
             asyncCopy=SUCCEEDED(src->CreateCommandQueue(&d,IID_PPV_ARGS(&copier))) &&
                 SUCCEEDED(src->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&packedReady)));

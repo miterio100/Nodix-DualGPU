@@ -665,10 +665,9 @@ struct NrSpare
         {
             release();
             disabled = true;
-            Trace("[DualGPU] NR spare unavailable, using single buffer");
+            Trace("[DualGPU] NR spare unavailable, reducing buffer count");
             return false;
         }
-        Trace("[DualGPU] NR double buffer ready %ux%u, shared temporal feature", g.pic_w, g.pic_h);
         return true;
     }
 
@@ -682,19 +681,50 @@ struct NrSpare
         g.has_source_copy = false;
     }
 };
-static NrSpare spareNr;
+// Keep the active resources in State. Each exchange parks the outgoing
+// resources and their exact completion mark in the oldest spare.
+static struct NrRing
+{
+    NrSpare banks[2];
+    unsigned next = 0, count = 0;
+    bool disabled = false;
+
+    bool ensure()
+    {
+        if (disabled) return false;
+        if (count) return true;
+        if (!banks[0].ensure()) return false;
+        count = DualFrameRelay::enabled("NODIX_TRIPLE_NR") && banks[1].ensure() ? 2u : 1u;
+        Trace("[DualGPU] NR banks=%u %ux%u, shared temporal feature", count+1, g.pic_w, g.pic_h);
+        return true;
+    }
+
+    void rotate()
+    {
+        banks[next].rotate();
+        next = (next+1) % count;
+    }
+
+    void release()
+    {
+        for (auto& bank : banks) bank.release();
+        next = count = 0;
+        disabled = false;
+    }
+} spareNr;
 
 // last_fence is a high-water mark on the shared timeline, including when
 // switching back to the synchronous path. Never reuse an unfinished slot.
 static bool AcquireNrFrame(bool rotate)
 {
-    const UINT64 retire = rotate ? spareNr.mark : g.last_fence;
+    const UINT64 retire = rotate ? spareNr.banks[spareNr.next].mark : g.last_fence;
     if (!lfCore.timeline) return false;
     const UINT64 done = lfCore.timeline->GetCompletedValue();
     if (done == UINT64_MAX) return false;
     if (dualMeasuring)
     {
         dualSample.nrDouble = rotate;
+        dualSample.nrTriple = rotate && spareNr.count == 2;
         dualSample.nrOverlap = rotate && g.last_fence > done;
         dualSample.nrSlotWait = rotate && retire > done;
     }
@@ -708,7 +738,8 @@ static bool AcquireNrFrame(bool rotate)
     if (!rotate)
     {
         g.last_fence = 0;
-        spareNr.mark = 0;
+        for (auto& bank : spareNr.banks) bank.mark = 0;
+        spareNr.next = 0;
     }
     return true;
 }
@@ -2038,7 +2069,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         dualNrMotion->GetDesc().Width == nw && dualNrMotion->GetDesc().Height == nh;
     // Native motion and depth are relay-slot resources. The estimator path
     // has a single mutable descriptor heap and must remain serialized.
-    static const bool asyncNr = DualFrameRelay::enabled("NODIX_ASYNC_NR");
+    static const bool asyncNr = DualFrameRelay::enabled("NODIX_ASYNC_NR") || DualFrameRelay::enabled("NODIX_TRIPLE_NR");
     const bool rotateNr = asyncNr && nr && !sr && !small_nr && !wait_gpu &&
         nativeMotion && g_dlss5_depth.tex && !g_dlss5_depth_refused &&
         passes == 1 && !reset && !dlss5::g.need_warmup && dlss5::spareNr.ensure();

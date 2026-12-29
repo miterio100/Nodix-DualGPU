@@ -27,7 +27,7 @@ struct DualFrameStats
     double allocator, luma, nr, fg, allocatorByStage[4];
     unsigned waits, lists;
     bool batch, nrDouble, nrOverlap, nrSlotWait;
-    bool fgDouble, fgPending, fgReuseWait;
+    bool fgDouble, fgPending, fgReuseWait, nrTriple, fgTriple;
 };
 static thread_local DualFrameStats dualSample{};
 static thread_local bool dualMeasuring = false;
@@ -35,7 +35,7 @@ static thread_local bool dualMeasuring = false;
 struct DualFrameWindow
 {
     unsigned nrDouble, nrOverlap, nrSlotWait;
-    unsigned fgDouble, fgPending, fgReuseWait;
+    unsigned fgDouble, fgPending, fgReuseWait, nrTriple, fgTriple;
     unsigned count, batches, waits, lists, gpuColors, gpuLumas;
     double total, peak, convert, prep, neural, generate;
     double allocator, luma, nr, fg, colorGpu, lumaGpu, allocatorByStage[4];
@@ -64,6 +64,8 @@ struct DualFrameWindow
         fgDouble += f.fgDouble ? 1u : 0u;
         fgPending += f.fgPending ? 1u : 0u;
         fgReuseWait += f.fgReuseWait ? 1u : 0u;
+        nrTriple += f.nrTriple ? 1u : 0u;
+        fgTriple += f.fgTriple ? 1u : 0u;
         if (++count < 120) return;
         const double n = count;
         Trace("[DualGPU] capture->ready CPU ms n=%u ring=%d batched=%u lists/frame=%.2f avg=%.3f peak=%.3f convert+luma=%.3f prep=%.3f NR=%.3f FG=%.3f",
@@ -75,6 +77,7 @@ struct DualFrameWindow
               allocatorByStage[0]/n, allocatorByStage[1]/n, allocatorByStage[2]/n, allocatorByStage[3]/n);
         Trace("[DualGPU] NR double buffered=%u/%u prior pending=%u slot waits=%u", nrDouble, count, nrOverlap, nrSlotWait);
         Trace("[DualGPU] FG double buffered=%u/%u prior pending=%u reuse waits=%u", fgDouble, count, fgPending, fgReuseWait);
+        Trace("[DualGPU] triple buffered frames NR=%u/%u FG=%u/%u (included in async totals)", nrTriple,count,fgTriple,count);
         *this = {};
     }
 };
