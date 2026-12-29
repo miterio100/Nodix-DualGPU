@@ -1227,8 +1227,11 @@ static void SwizzleBind(ID3D12Resource *from)
 }
 
 // Run the channel-order pass from the bridge into the pipeline's picture.
-static bool SwizzleIntoPicture(Pipeline &pipe)
+static bool SwizzleIntoPicture(Pipeline &pipe, bool deferLuma)
 {
+    if (!FinishLumaReadback()) return false;
+    // Prime synchronously after startup, a resize or missing analysis data.
+    deferLuma = deferLuma && lfLuma.haveSample && lfCap.has_frame && lfCap.luma_ok;
     static ULONGLONG last_display_query = 0;
     if (GetTickCount64() - last_display_query > 1000 || last_display_query == 0)
     {
@@ -1328,7 +1331,7 @@ static bool SwizzleIntoPicture(Pipeline &pipe)
         // together without rewriting descriptors still in use. Its final
         // readback fence covers BOTH jobs, avoiding a GPU time-slice wait
         // between two dependent pieces of the same captured picture.
-        const bool luma_ok = fence && LumaFromPicture();
+        const bool luma_ok = fence && LumaFromPicture(deferLuma);
         if (!luma_ok && !GpuStageWait(GS_CONVERT, fence, 10000)) return false;
         lfCap.luma_ok = luma_ok;
         if (lfRun.gpu_lost) return false;

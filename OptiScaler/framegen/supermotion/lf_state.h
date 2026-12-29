@@ -172,6 +172,8 @@ static CaptureState lfCap;
 // The small luma (scene cut, repeated frames) and NVIDIA Optical Flow's.
 struct LumaState
 {
+    bool haveSample = false;
+    UINT64 pendingReadback = 0; // Protects the readback buffer and conversion descriptors.
     ID3D12DescriptorHeap *heap = nullptr; // separate from capture conversion
     BYTE                   *view = nullptr;
     size_t                  size = 0;

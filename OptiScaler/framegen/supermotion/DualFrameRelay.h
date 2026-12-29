@@ -189,6 +189,12 @@ void main(uint3 p : SV_DispatchThreadID) {
         return true;
     }
 public:
+    // Opt-in per process. Keep the tested path unchanged unless explicitly selected.
+    static bool enabled(const char* name)
+    {
+        char value[2]{};
+        return GetEnvironmentVariableA(name, value, sizeof(value)) == 1 && value[0] == '1';
+    }
     Texture* nrMotion=nullptr;
     static bool drain(ID3D12CommandQueue* q, HRESULT& lastError)
     {
@@ -220,7 +226,7 @@ public:
         hadDepth=hadVelocity=false;
     }
     bool transfer(ID3D12CommandQueue* producer, ID3D12CommandQueue* consumer, ID3D12CommandQueue* display,
-                  Texture* color, Texture*& picture, SuperMotionNativeFrameData& data)
+                  Texture* color, Texture* bridge, Texture*& picture, SuperMotionNativeFrameData& data)
     {
         if (broken) return false;
         broken=true;
@@ -247,6 +253,20 @@ public:
                 return false;
             }
             d.Flags=D3D12_RESOURCE_FLAG_NONE; d.Alignment=0; d.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN; d.MipLevels=1;
+            // The receive list and SwizzleIntoPicture are ordered on the same direct queue.
+            // Only the color lane can use the persistent bridge: motion/depth need history.
+            if (i==0 && bridge) {
+                const auto dst=bridge->GetDesc();
+                if (dst.Width==d.Width && dst.Height==d.Height && dst.Format==d.Format &&
+                    dst.Dimension==d.Dimension && dst.SampleDesc.Count==1 && dst.DepthOrArraySize==1 &&
+                    dst.MipLevels==1 && !(dst.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+                    if (s.local[0].Get()!=bridge) {
+                        s.motion.Reset();
+                        s.views.Reset();
+                        s.local[0]=bridge;
+                    }
+                }
+            }
             auto old=s.local[i] ? s.local[i]->GetDesc() : D3D12_RESOURCE_DESC{};
             if (old.Width!=d.Width || old.Height!=d.Height || old.Format!=d.Format) {
                 if (s.local[i] && !drained) {
@@ -309,7 +329,7 @@ public:
         data.velocityBefore=history(1,hadVelocity); data.depthBefore=history(2,hadDepth);
         hadVelocity=data.velocity!=nullptr; hadDepth=data.depth!=nullptr;
         if (seq==1 || seq%300==0)
-            LOG_INFO("[DualGPU] frame {} bytes {} motion={} depth={} HUDless={} UI={}", seq,total,
+            LOG_INFO("[DualGPU] frame {} bytes {} directColor={} motion={} depth={} HUDless={} UI={}", seq,total,picture==bridge,
                      hadVelocity,hadDepth,data.hudless!=nullptr,data.ui!=nullptr);
         broken=false;
         return true;

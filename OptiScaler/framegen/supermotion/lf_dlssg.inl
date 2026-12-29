@@ -649,6 +649,9 @@ static void FgPresenter()
     UINT64 trace_sequence = 0;
     unsigned trace_code = 0;
     FgPace pace;
+    const bool dualP95 = DualFrameRelay::enabled("NODIX_PACE_P95") &&
+                         Config::Instance()->DualGpu5080.value_or_default();
+    if (dualP95) Trace("[DualGPU] P95 pacing requested for fixed 2x, queue target 1");
     // SM_DIAG=1: what drawing a frame costs on the card (a real one, one in
     // between), by time stamps at the two ends of its list.
     winrt::com_ptr<ID3D12QueryHeap> stamps;
@@ -1329,6 +1332,7 @@ static void FgPresenter()
         const bool fits = span <= 0.0 || (chosen->count + 1) <= 1.02 * span * OutputRefresh();
         bool scheduled = chosen->interpolate && span > 0.0 && !irregular;
         pace.cover_all = chosen->ad_on && chosen->interpolate;
+        pace.useP95 = dualP95 && chosen->count == 1 && !chosen->ad_on;
         quick = chosen->interpolate && step > 0.0 && step < 0.0035 && !dumped;
         // Round 91 (tests\smooth: GitHub #83's "as if MFG switched off and on"): a pair with nothing in between - the
         // first after the game rested, after a cut, the generator starting fresh - forgot the delay and showed its

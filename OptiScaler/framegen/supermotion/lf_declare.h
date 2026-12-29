@@ -77,14 +77,15 @@ static void FlowLumaStop();
 static bool FlowLumaReady(UINT capture_w, UINT capture_h);
 static bool LumaPipelineReady();
 static bool LumaStart(UINT width, UINT height);
-static bool LumaFromPicture();
+static bool FinishLumaReadback();
+static bool LumaFromPicture(bool defer = false);
 static bool CaptureDeviceReady();
 static HMONITOR MonitorByName(const wchar_t *name);
 static IDXGIOutput *FindCaptureOutput(IDXGIAdapter1 *card, HMONITOR *elsewhere = nullptr);
 static bool DeskStart(UINT w, UINT hgt);
 static BridgeResult BridgeFrame(ID3D11Texture2D *frame, UINT *out_w, UINT *out_h,
                                       DXGI_FORMAT *out_format = nullptr);
-static bool SwizzleIntoPicture(Pipeline &pipe);
+static bool SwizzleIntoPicture(Pipeline &pipe, bool deferLuma = false);
 static bool DeskTake(Pipeline &pipe);
 static void WindowStop();
 static bool SourceLive();

@@ -4404,15 +4404,34 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     // Wait on GPU for the game's rendering + ImGui overlay into _buffers[completed]
     const UINT64 fv = ++_gameFenceVal;
     ID3D12Resource* picture = _buffers[completed];
+    static const bool directColor = DualFrameRelay::enabled("NODIX_DIRECT_COLOR");
+    static const bool asyncLuma = DualFrameRelay::enabled("NODIX_ASYNC_LUMA");
+    auto* bridge = directColor && lfCore.direct_queue == _computeQueue ? lfCap.bridge12 : nullptr;
     if (_relay && _relay->failed()) return _relay->failure();
+    const bool profileRelay = _relay && PhasesOn();
+    const double relayStart = profileRelay ? PhaseClock() : 0.0;
     if (_relay && !_relay->transfer(_gameQueue, _computeQueue, _presentQueue, _buffers[completed],
-                                    picture, g_opti_frame))
+                                    bridge, picture, g_opti_frame))
     {
         const HRESULT src = _device->GetDeviceRemovedReason();
         const HRESULT dst = _engineDevice->GetDeviceRemovedReason();
         LOG_ERROR("[DualGPU] Transfer failed frame={} hr=0x{:08X} gameRemoved=0x{:08X} neuralRemoved=0x{:08X}",
                   fv, (UINT)_relay->failure(), (UINT)src, (UINT)dst);
         return _relay->failure();
+    }
+    if (profileRelay)
+    {
+        static unsigned samples = 0;
+        static double sum = 0, peak = 0;
+        const double ms = 1000.0 * (PhaseClock() - relayStart);
+        sum += ms;
+        peak = std::max(peak, ms);
+        if (++samples == 120)
+        {
+            Trace("[DualGPU] relay CPU submission incl. slot waits: avg %.3f ms peak %.3f ms over %u frames", sum / samples, peak, samples);
+            samples = 0;
+            sum = peak = 0;
+        }
     }
     if (FAILED(_gameQueue->Signal(_gameFence, fv)) || (!_relay && FAILED(lfCore.direct_queue->Wait(_gameFence, fv))))
         return _real->Present(SyncInterval, Flags);
@@ -4457,21 +4476,24 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         }
     }
 
-    // Copy _buffers[completed] into lfCap.bridge12 at the start of the SuperMotion command list
+    // The direct receive list already restored bridge12 to COMMON. Keep the original copy for other layouts.
     if (!CmdOpen())
         return _real->Present(SyncInterval, Flags);
 
-    D3D12_RESOURCE_BARRIER preCopy[2] = {
-        Barrier(picture, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)
-    };
-    lfCore.cmd->ResourceBarrier(2, preCopy);
-    lfCore.cmd->CopyResource(lfCap.bridge12, picture);
-    D3D12_RESOURCE_BARRIER postCopy[2] = {
-        Barrier(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
-        Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
-    };
-    lfCore.cmd->ResourceBarrier(2, postCopy);
+    if (!_relay || picture != lfCap.bridge12)
+    {
+        D3D12_RESOURCE_BARRIER preCopy[2] = {
+            Barrier(picture, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)
+        };
+        lfCore.cmd->ResourceBarrier(2, preCopy);
+        lfCore.cmd->CopyResource(lfCap.bridge12, picture);
+        D3D12_RESOURCE_BARRIER postCopy[2] = {
+            Barrier(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
+            Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
+        };
+        lfCore.cmd->ResourceBarrier(2, postCopy);
+    }
     // NODIX r138j: the game's own frame, when the bridge handed it for this Present (DLSS 5 works on it)
     const bool nativeFrame = !_relay && TakeBridgeColor(_device);
     CmdCarry();
@@ -4482,7 +4504,10 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     lfCap.stamp = double(qpc.QuadPart) / double(freq.QuadPart);
     lfCap.picture_changed = true;
 
-    if (!SwizzleIntoPicture(g_inproc_pipe))
+    // Native motion and reset flags remain current; only CPU luminance analysis may lag.
+    const bool deferLuma = _relay && asyncLuma && FgRequested() && g_opti_frame.valid &&
+        g_opti_frame.velocity && g_opti_frame.depth && !g_opti_frame.reset && g_inproc_real_count > 0;
+    if (!SwizzleIntoPicture(g_inproc_pipe, deferLuma))
         return S_OK;
 
     SourceSeen(false);

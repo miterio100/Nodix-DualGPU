@@ -96,6 +96,8 @@ static bool LumaStart(UINT width, UINT height)
 // Free the small luma.
 static void LumaStop()
 {
+    lfLuma.haveSample = false;
+    lfLuma.pendingReadback = 0; // In-process teardown drains the queue first.
     FlowLumaStop();
     if (lfLuma.heap) { lfLuma.heap->Release(); lfLuma.heap = nullptr; }
     lfLuma.mapped = false;
@@ -109,7 +111,7 @@ static void LumaStop()
 }
 
 // Average the picture down into the small luma.
-static bool LumaFromPicture()
+static bool LumaFromPicture(bool defer)
 {
     if (!lfLuma.mapped || !lfCap.rgba) return false;
     if (!CmdOpen()) return false;
@@ -186,7 +188,23 @@ static bool LumaFromPicture()
     lfCore.cmd->ResourceBarrier(2, backs);
     GpuStageClose(GS_LUMA);
     const UINT64 fence = CmdSubmit();
+    if (!fence) return false;
+    lfLuma.pendingReadback = fence;
+    if (defer && PhasesOn()) {
+        static unsigned deferred = 0;
+        if (deferred++ % 300 == 0) Trace("[DualGPU] deferred luminance readback, mark=%llu", fence);
+    }
+    return defer || FinishLumaReadback();
+}
+
+// A single outstanding readback. Never map, reuse its storage or rewrite the
+// shader-visible descriptors until the queue has retired the previous dispatch.
+static bool FinishLumaReadback()
+{
+    const UINT64 fence = lfLuma.pendingReadback;
+    if (!fence) return true;
     if (!GpuStageWait(GS_LUMA, fence, 10000)) { Trace("[luma] waited too long for the card"); return false; }
+    lfLuma.pendingReadback = 0;
 
     BYTE *mapped = nullptr;
     D3D12_RANGE rr = { 0, static_cast<SIZE_T>(lfLuma.pitch) * lfLuma.h };
@@ -195,6 +213,7 @@ static bool LumaFromPicture()
         memcpy(lfLuma.view + static_cast<size_t>(y) * lfLuma.w,
                mapped + static_cast<size_t>(y) * lfLuma.pitch, lfLuma.w);
     lfLuma.readback->Unmap(0, nullptr);
+    lfLuma.haveSample = true;
     return true;
 }
 

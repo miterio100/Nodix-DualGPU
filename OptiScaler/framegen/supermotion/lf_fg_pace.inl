@@ -56,8 +56,10 @@ struct FgPace
     // Round 56, Adaptive MFG: the delay covers every pair of the last ones, not 97 in a hundred - a beat that
     // passes before its pair comes is a hole of three or four beats, the uneven step Adaptive is there to end.
     bool cover_all = false;
+    bool useP95 = false;
+    unsigned consecutiveLate = 0, recover = 0;
 
-    void Forget() { count = next = 0; delay = 0.0; settled = false; }
+    void Forget() { consecutiveLate = recover = 0; count = next = 0; delay = 0.0; settled = false; }
 
     // A pair far longer than the ones around it (round 30): something on a
     // page changed after a rest - a line highlighted, a notice appearing.
@@ -95,6 +97,9 @@ struct FgPace
         }
         const unsigned queue = FgQueueTarget();
         if (queue == 0) return sorted[count / 2];
+        // Fixed 2x only. Keep the full margin for warm-up and after consecutive misses.
+        if (queue == 1 && useP95 && !cover_all && !recover && count >= 32)
+            return sorted[(95 * count + 99) / 100 - 1] + 0.0005;
         if (queue == 1) return sorted[count - 1] + 0.0005;      // (round 88p: every pair of the last ones covered - see above)
         return sorted[count - 1] + 0.5 * step;
     }
@@ -140,8 +145,14 @@ struct FgPace
         // shown as soon as they can be): raising it at once and coming back
         // down was a second of drift for one hiccup. Lateness that stays
         // shows in the needs, and the delay follows those.
-        const double wanted = Wanted(step);
         const bool came_late = need > delay;
+        if (useP95)
+        {
+            if (recover) --recover;
+            consecutiveLate = came_late ? consecutiveLate + 1 : 0;
+            if (consecutiveLate >= 2) recover = kNeeds;
+        }
+        const double wanted = Wanted(step);
         if (came_late) ++late;
         // Within half a millisecond of what is wanted it stays where it is:
         // following every small move of the needs was itself a slow wave of

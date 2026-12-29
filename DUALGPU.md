@@ -46,3 +46,25 @@ during Present requires restart. Early device creation depends on intercepting
 D3D12 creation in time. NGX still shares one process. Driver platform errors,
 HDR, resize, performance and application compatibility require hardware testing.
 No game files, credentials or proprietary NVIDIA runtime DLLs are bundled.
+
+## Experimental dual-GPU latency controls
+
+Set these environment variables to 1 before process launch. Unset or 0 preserves
+the original behavior. They are independent and do not change device selection.
+
+- NODIX_DIRECT_COLOR writes the received color into bridge12 on the same direct
+  queue when the layout matches. Check directColor=true in OptiScaler.log.
+  This removes a local GPU copy, not the cross-adapter transfer.
+- NODIX_ASYNC_LUMA defers CPU luminance analysis one frame during FG with native
+  motion and depth. The first sample and resets remain synchronous. A fence
+  protects the single readback buffer before reuse. Check fast camera turns,
+  static areas, transitions and changes of resolution for artifacts.
+- NODIX_PACE_P95 uses the 95th percentile for fixed 2x at Queue target 1 after
+  32 pairs, outside Ultra Smooth. Two consecutive misses restore the original
+  target for 96 samples. Check late pairs, dropped pairs and pacing.
+
+Compare a baseline, each switch alone, then the combination on the same route.
+Use LF_PHASE=1 consistently for diagnostics. Relay CPU submission includes slot
+waits and is not a GPU copy duration. Compare source, real and generated counts
+per elapsed second, real frame intervals, and sample-weighted display latency.
+Exclude loading and report sample counts. Do not infer input latency from DXGI.
