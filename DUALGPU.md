@@ -68,3 +68,22 @@ Use LF_PHASE=1 consistently for diagnostics. Relay CPU submission includes slot
 waits and is not a GPU copy duration. Compare source, real and generated counts
 per elapsed second, real frame intervals, and sample-weighted display latency.
 Exclude loading and report sample counts. Do not infer input latency from DXGI.
+
+## Dual GPU allocator and luma experiments
+
+Set these process environment variables before launch. Restart between profiles.
+Keep NODIX_ASYNC_LUMA=1, SM_SERIAL=0, SM_PRESENT_CLEAR=0 and QueueTarget=1.
+
+- NODIX_ALLOCATOR_RING accepts 3 (default), 6 or 8. This controls the number
+  of reusable direct command allocators on the neural device. It does not
+  change the number of frames allowed in the presentation queue.
+- NODIX_BATCH_LUMA=1 records color conversion and deferred luma together with
+  one submission and fence. Default off. The first frame, resets and missing
+  inputs retain the original path.
+- LF_PHASE=1 prints CPU, nested waits and GPU samples every 120 completed
+  NR+FG submissions on the Present thread. Compare each ring with batching
+  off and on for 10 seconds after loading. Check batched count and lists/frame.
+  The relay submission precedes capture. Its logged units are now ms (older
+  builds inflated this value by 1000). Nested waits are included in CPU times.
+  GPU timestamps are collected after retirement and may span adjacent windows.
+  These durations do not measure end-to-end display latency.

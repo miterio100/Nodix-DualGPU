@@ -204,8 +204,20 @@ static void QueryRead(int slot)
     {
         const double timeout_ms = static_cast<double>(ts[1] - ts[0]) * 1000.0
                           / static_cast<double>(lfProf.tick_rate);
-        lfProf.gpu_sum[stage] += timeout_ms;
-        if (timeout_ms > lfProf.gpu_peak[stage]) lfProf.gpu_peak[stage] = timeout_ms;
+        double stageMs = timeout_ms;
+        if (stage == GS_CONVERT && lfProf.joined_luma[slot] && ts[2] >= ts[0] && ts[2] <= ts[1])
+        {
+            stageMs = double(ts[2] - ts[0]) * 1000.0 / double(lfProf.tick_rate);
+            const double lumaMs = timeout_ms - stageMs;
+            lfProf.gpu_sum[GS_LUMA] += lumaMs;
+            if (lumaMs > lfProf.gpu_peak[GS_LUMA]) lfProf.gpu_peak[GS_LUMA] = lumaMs;
+            ++lfProf.gpu_n[GS_LUMA];
+            if (dualMeasuring) { dualWindow.lumaGpu += lumaMs; ++dualWindow.gpuLumas; }
+        }
+        if (dualMeasuring && stage == GS_CONVERT) { dualWindow.colorGpu += stageMs; ++dualWindow.gpuColors; }
+        if (dualMeasuring && stage == GS_LUMA) { dualWindow.lumaGpu += stageMs; ++dualWindow.gpuLumas; }
+        lfProf.gpu_sum[stage] += stageMs;
+        if (stageMs > lfProf.gpu_peak[stage]) lfProf.gpu_peak[stage] = stageMs;
         ++lfProf.gpu_n[stage];
         if (lfProf.last_gpu_end != 0 && ts[0] >= lfProf.last_gpu_end)
         {
@@ -227,6 +239,7 @@ static bool GpuStageOpen(GpuStage stage)
     if (!PhasesOn()) return false;
     lfProf.stage_now = stage;
     if (!QueriesReady()) return false;
+    lfProf.joined_luma[lfCore.ring_slot] = false;
     lfProf.slot_stage[lfCore.ring_slot] = stage;
     lfCore.cmd->EndQuery(lfProf.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, lfCore.ring_slot * 4);
     return true;

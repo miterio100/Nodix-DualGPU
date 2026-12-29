@@ -111,11 +111,14 @@ static void LumaStop()
 }
 
 // Average the picture down into the small luma.
-static bool LumaFromPicture(bool defer)
+static bool LumaFromPicture(bool defer, bool joined)
 {
     if (!lfLuma.mapped || !lfCap.rgba) return false;
-    if (!CmdOpen()) return false;
-    GpuStageOpen(GS_LUMA);
+    if (!joined)
+    {
+        if (!CmdOpen()) return false;
+        GpuStageOpen(GS_LUMA);
+    }
 
     D3D12_RESOURCE_BARRIER to_srv = Barrier(lfCap.rgba, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -186,7 +189,8 @@ static bool LumaFromPicture(bool defer)
                                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     D3D12_RESOURCE_BARRIER backs[2] = { back_uav, back_uav2 };
     lfCore.cmd->ResourceBarrier(2, backs);
-    GpuStageClose(GS_LUMA);
+    if (joined) GpuStageClose(GS_CONVERT, 3);
+    else GpuStageClose(GS_LUMA);
     const UINT64 fence = CmdSubmit();
     if (!fence) return false;
     lfLuma.pendingReadback = fence;
@@ -203,7 +207,9 @@ static bool FinishLumaReadback()
 {
     const UINT64 fence = lfLuma.pendingReadback;
     if (!fence) return true;
+    const double tRead = dualMeasuring ? PhaseClock() : 0.0;
     if (!GpuStageWait(GS_LUMA, fence, 10000)) { Trace("[luma] waited too long for the card"); return false; }
+    if (dualMeasuring) dualSample.luma += PhaseClock() - tRead;
     lfLuma.pendingReadback = 0;
 
     BYTE *mapped = nullptr;

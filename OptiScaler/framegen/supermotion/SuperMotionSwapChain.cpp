@@ -155,6 +155,7 @@ static NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, con
 #include "lf_types.h"
 #include "lf_declare.h"
 #include "lf_state.h"
+#include "dual_frame_metrics.inl"
 #include "lf_shader_cache.inl"
 
 #include "capture_shortcuts.inl"
@@ -3969,7 +3970,9 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
                       FgComputeCapability());
         }
 
-        for (int i = 0; i < GpuCore::kRing; ++i)
+        lfCore.active_ring = _relay ? DualAllocatorCount() : 3;
+        if (_relay) Trace("[DualGPU] allocator ring=%d batch luma requested=%d", lfCore.active_ring, int(DualBatchLuma()));
+        for (int i = 0; i < lfCore.active_ring; ++i)
         {
             if (FAILED(_engineDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&lfCore.allocators[i]))))
                 return false;
@@ -4423,7 +4426,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     {
         static unsigned samples = 0;
         static double sum = 0, peak = 0;
-        const double ms = 1000.0 * (PhaseClock() - relayStart);
+        const double ms = PhaseClock() - relayStart;
         sum += ms;
         peak = std::max(peak, ms);
         if (++samples == 120)
@@ -4507,9 +4510,12 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     // Native motion and reset flags remain current; only CPU luminance analysis may lag.
     const bool deferLuma = _relay && asyncLuma && FgRequested() && g_opti_frame.valid &&
         g_opti_frame.velocity && g_opti_frame.depth && !g_opti_frame.reset && g_inproc_real_count > 0;
+    DualMeasureScope measurement(profileRelay);
+    if (profileRelay) dualSample.capture = lfCap.stamp * 1000.0;
     if (!SwizzleIntoPicture(g_inproc_pipe, deferLuma))
         return S_OK;
 
+    if (profileRelay) dualSample.converted = PhaseClock();
     SourceSeen(false);
     FgGateFresh(lfCap.stamp);
 
@@ -4600,7 +4606,9 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         if (nativeFrame && g_native_copy != nullptr)
             g_dlss5_native = { g_native_copy, g_native_copy_w, g_native_copy_h, g_native_copy_format };
         dualNrMotion = _relay ? _relay->nrMotion : nullptr;
+        if (profileRelay) dualSample.preNr = PhaseClock();
         const bool nrOk = Dlss5Run(g_inproc_pipe, restart, false, !generating);
+        if (profileRelay) dualSample.postNr = PhaseClock();
         dualNrMotion = nullptr;
         if (_relay && (g_inproc_real_count % 300 == 0 || (!nrOk && g_inproc_real_count % 60 == 0)))
             LOG_INFO("[DualGPU] 5080 Dlss5Run={} nativeMV={} FG requested={} failed={}",

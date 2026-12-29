@@ -1304,6 +1304,25 @@ static bool SwizzleIntoPicture(Pipeline &pipe, bool deferLuma)
                                                   D3D12_RESOURCE_STATE_COMMON);
     D3D12_RESOURCE_BARRIER post_c[3] = { to_uav, to_nps, to_common };
     lfCore.cmd->ResourceBarrier(3, post_c);
+    // Same queue and resource barriers. Only batch when the previous readback
+    // has retired and this dual-GPU frame is eligible for deferred analysis.
+    const bool joinLuma = deferLuma && !g_capture_joined && lfLuma.mapped && lfCap.rgba &&
+                          FgRequested() && DualBatchLuma();
+    if (joinLuma)
+    {
+        if (dualMeasuring) dualSample.batch = true;
+        // Index 2 separates the two dispatches within one timestamp range.
+        if (lfProf.query_state == 1 && lfProf.stage_now == GS_CONVERT)
+        {
+            lfProf.joined_luma[lfCore.ring_slot] = true;
+            lfCore.cmd->EndQuery(lfProf.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, lfCore.ring_slot * 4 + 2);
+        }
+        if (!LumaFromPicture(true, true)) return false;
+        lfCap.luma_ok = true;
+        lfCap.has_frame = true;
+        lfCap.reopen_tried = false;
+        return true;
+    }
     GpuStageClose(GS_CONVERT);
     // The luma came with the copy (Luma11): nothing of the conversion is read
     // back, so it is not waited for. Sent at once it follows the copy on the

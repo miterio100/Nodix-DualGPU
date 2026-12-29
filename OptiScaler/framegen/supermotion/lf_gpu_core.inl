@@ -1,5 +1,5 @@
 // lf_gpu_core.inl - the D3D12 device and the one command list everything is
-// recorded into: a ring of three allocators guarded by a timeline fence, and
+// recorded into: a configurable ring of allocators guarded by a timeline fence, and
 // the card choice (the one picked in the app, else the first NVIDIA card).
 
 // How many cards of a kind are really in the machine: the display devices on
@@ -186,7 +186,8 @@ static bool GpuCoreStart()
     }
     Trace("[card] D3D12 device up");
 
-    for (int i = 0; i < GpuCore::kRing; ++i)
+    lfCore.active_ring = 3;
+    for (int i = 0; i < lfCore.active_ring; ++i)
         lfCore.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
                                       reinterpret_cast<void **>(&lfCore.allocators[i]));
     if (lfCore.allocators[0] != nullptr)
@@ -270,6 +271,13 @@ static bool CmdOpen()
         if (phase)
         {
             const double spent = PhaseClock() - t_wait;
+            if (dualMeasuring && !dualSample.ready)
+            {
+                const int stage = dualSample.postNr ? 3 : dualSample.preNr ? 2 : dualSample.converted ? 1 : 0;
+                dualSample.allocator += spent;
+                dualSample.allocatorByStage[stage] += spent;
+                ++dualSample.waits;
+            }
             ++lfProf.allocator_waits;
             lfProf.allocator_wait_sum += spent;
             if (spent > lfProf.allocator_wait_peak) lfProf.allocator_wait_peak = spent;
@@ -312,10 +320,11 @@ static UINT64 CmdSubmit()
         lfProf.stage_now = GS_NONE;
         return 0;
     }
+    if (dualMeasuring) ++dualSample.lists;
     lfCore.allocator_mark[lfCore.ring_slot] = v;
     if (lfProf.stage_now != GS_NONE && lfProf.slot_stage[lfCore.ring_slot] != GS_NONE)
         lfProf.slot_mark[lfCore.ring_slot] = v;
-    lfCore.ring_slot = (lfCore.ring_slot + 1) % GpuCore::kRing;
+    lfCore.ring_slot = (lfCore.ring_slot + 1) % lfCore.active_ring;
     if (phase)
     {
         lfProf.stamp.fence = v;
@@ -410,7 +419,7 @@ static bool CmdSubmitShow(DWORD timeout_ms)
     SpoutAfter(lfCore.show_queue);
     lfProf.stage_now = GS_NONE;
     const int slot = lfCore.ring_slot;
-    lfCore.ring_slot = (lfCore.ring_slot + 1) % GpuCore::kRing;
+    lfCore.ring_slot = (lfCore.ring_slot + 1) % lfCore.active_ring;
     const bool done = signalled && AwaitMark(fence, value, timeout_ms);
     // Not done in time: the allocator must not be reused until everything is.
     lfCore.allocator_mark[slot] = done ? 0 : lfCore.timeline_value;

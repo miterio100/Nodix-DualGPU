@@ -1732,7 +1732,9 @@ static bool Dlss5RestoreSource(Pipeline &pipe)
         return false;
     if (dlss5::g.last_fence)
     {
+        const double waitStartMs = dualMeasuring ? PhaseClock() : 0.0;
         if (!AwaitMark(lfCore.timeline, dlss5::g.last_fence, 10000)) return false;
+        if (dualMeasuring) dualSample.nr += PhaseClock() - waitStartMs;
         dlss5::g.last_fence = 0;
     }
     if (!CmdOpen()) return false;
@@ -1946,7 +1948,9 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     if (from_source_copy && !dlss5::g.has_source_copy) return true;
     if (dlss5::g.last_fence)
     {
+        const double waitStartMs = dualMeasuring ? PhaseClock() : 0.0;
         if (!AwaitMark(lfCore.timeline, dlss5::g.last_fence, 10000)) return false;
+        if (dualMeasuring) dualSample.nr += PhaseClock() - waitStartMs;
         dlss5::g.last_fence = 0;
     }
 

@@ -3,7 +3,7 @@
 // pipeline state, and the luma shader that lives in a C string.
 #pragma once
 
-// The device and its one command list, recorded on a ring of three
+// The device and its one command list, recorded on a configurable ring of
 // allocators; the timeline fence says when an allocator may be reused.
 struct GpuCore
 {
@@ -11,7 +11,8 @@ struct GpuCore
     ID3D12CommandQueue        *direct_queue;
     ID3D12CommandQueue        *show_queue;      // the output window's own (lf_gpu_core.inl)
     ID3D12GraphicsCommandList *cmd;
-    static const int           kRing = 3;
+    static const int           kRing = 8; // storage capacity, not queued frames
+    int                        active_ring;
     ID3D12CommandAllocator    *allocators[kRing];
     UINT64                     allocator_mark[kRing];
     int                        ring_slot;

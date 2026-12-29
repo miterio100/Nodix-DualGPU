@@ -78,7 +78,7 @@ static bool FlowLumaReady(UINT capture_w, UINT capture_h);
 static bool LumaPipelineReady();
 static bool LumaStart(UINT width, UINT height);
 static bool FinishLumaReadback();
-static bool LumaFromPicture(bool defer = false);
+static bool LumaFromPicture(bool defer = false, bool joined = false);
 static bool CaptureDeviceReady();
 static HMONITOR MonitorByName(const wchar_t *name);
 static IDXGIOutput *FindCaptureOutput(IDXGIAdapter1 *card, HMONITOR *elsewhere = nullptr);

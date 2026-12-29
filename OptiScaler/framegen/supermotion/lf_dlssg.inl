@@ -452,6 +452,7 @@ static bool FgCollect()
     g_fg_pending.mark = 0;
     const double from = LatencyNow();
     if (!FgAwait(lfCore.timeline, p.mark, 30000)) return false;
+    if (dualMeasuring) dualSample.fg += (LatencyNow() - from) * 1000.0;
     g_steady.fence_us += static_cast<unsigned>(std::clamp((LatencyNow() - from) * 1e6, 0.0, 1e6));
     FgCostRead();
     g_fg_still_before = FgStillCounted();
@@ -3115,6 +3116,7 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
         slot->done_at = 0.0;
         slot->denied = xe_refused;
         slot->ready_at = LatencyNow();
+        if (dualMeasuring) dualSample.ready = slot->ready_at * 1000.0;
         // Without a time stamp of the capture's the moment is when it was taken.
         const double raw = source > 0 ? source : taken;
         const bool chained = interpolate && source > 0 && source_before > 0 && source > source_before;
