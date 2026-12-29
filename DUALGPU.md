@@ -96,15 +96,43 @@ ring and luma settings for an A/B comparison. The additional RGBA8 surfaces
 use about 57 MiB at 3440x1440 before alignment and driver overhead.
 
 The CPU can record the next NR evaluation while the previous one is pending.
-A single feature keeps temporal history in order on the 5080 direct queue.
+Each pass keeps its own temporal feature in order on the 5080 direct queue.
 The slot fence covers the final copy to the FG input. Warm-up, resets, missing
-native motion/depth, scaled or multi-pass NR, and synchronous frames retain
+native motion/depth, scaled NR, unsupported pass counts and synchronous frames retain
 the original wait. An unavailable spare falls back to single buffering.
 
 With LF_PHASE=1 check NR double buffered, prior pending and slot waits every
 120 frames. Compare prevNR, prevFG, allocator waits, capture-to-ready, real
 cadence and presentation latency. A shorter prevNR wait alone may just move
 the stall to FG or command allocator reuse.
+
+### Full-resolution NR pass comparison
+
+Set these in the launch environment before starting the existing dual GPU
+profile. Keep WorkingScale=1.0, COPY, triple FG and the wire settings fixed.
+
+```bat
+set NODIX_ASYNC_NR=1
+set NODIX_ASYNC_MULTIPASS=1
+set NODIX_NR_PINGPONG=1
+set NODIX_NR_BANKS=2
+set NODIX_NR_PASSES=2
+set NODIX_NR_PASS_TIMING=1
+```
+
+NR_PASSES accepts 1..4 and overrides [DlssNr] Passes for this process.
+Unset it for menu control. NR_BANKS accepts 1 (serialize), 2 or 3 and
+overrides the legacy triple NR selection. With asynchronous NR enabled,
+ASYNC_MULTIPASS allows rotation for 2..4 passes. PINGPONG independently
+removes intermediate copies by alternating two UAVs within a frame.
+Both switches and timing default off. Each extra multipass bank includes
+one additional scratch surface beyond the single-pass bank's textures.
+Five and six passes retain the synchronous copy path.
+
+NR_PASS_TIMING reports mean GPU milliseconds per successful NGX evaluation
+every 60 samples, excluding inter-pass copies and frame queue waits.
+Compare against LF_PHASE and real frame cadence. More banks can increase
+latency. Passes within one frame remain sequential.
 
 ## Asynchronous DLSS-G retirement
 

@@ -3477,7 +3477,14 @@ static void SyncDlss5ForEngine(Config* cfg)
     smOpt.upscaler.store(7);
     smOpt.dlss5_model.store(static_cast<int>(std::min<uint32_t>(cfg->DlssNrPreset.value_or_default(), 1u)));
     smOpt.dlss5_style.store(static_cast<int>(std::min<uint32_t>(cfg->DlssNrStyle.value_or_default(), 2u)));
-    smOpt.dlss5_passes.store(std::clamp(static_cast<int>(cfg->DlssNrPasses.value_or_default()), 1, 6));
+    // Process-local A/B override. Leave the saved menu setting untouched.
+    static const int nrPassOverride = []() -> int {
+        char v[4]{};
+        return GetEnvironmentVariableA("NODIX_NR_PASSES", v, sizeof(v)) == 1 &&
+            v[0] >= '1' && v[0] <= '4' ? v[0] - '0' : 0;
+    }();
+    smOpt.dlss5_passes.store(nrPassOverride ? nrPassOverride :
+        std::clamp(static_cast<int>(cfg->DlssNrPasses.value_or_default()), 1, 6));
     smOpt.dlss5_scale.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrWorkingScale.value_or_default() * 100.0f)), 25, 100));
     smOpt.dlss5_intensity.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrIntensity.value_or_default() * 100.0f)), 0, 300));
     smOpt.dlss5_tone.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrLocalTone.value_or_default() * 100.0f)), 0, 200));

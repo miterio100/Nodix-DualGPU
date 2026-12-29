@@ -633,11 +633,104 @@ static ID3D12Resource *MakeTex(UINT w, UINT hgt, DXGI_FORMAT fmt, bool uav, D3D1
     return r;
 }
 
+static unsigned NrBanksWanted()
+{
+    char v[8]{};
+    if (GetEnvironmentVariableA("NODIX_NR_BANKS", v, sizeof(v)) == 1 && v[0] >= '1' && v[0] <= '3')
+        return unsigned(v[0] - '0');
+    return DualFrameRelay::enabled("NODIX_TRIPLE_NR") ? 3u : 2u;
+}
+
+// One timestamp set per frame bank. AcquireNrFrame has retired the bank
+// before begin() reads its previous sample. Never wait for instrumentation.
+struct NrPassTimer
+{
+    ID3D12QueryHeap *queries = nullptr;
+    ID3D12Resource *readback = nullptr;
+    UINT64 hz = 0;
+    UINT pending = 0;
+    bool unavailable = false;
+
+    void release()
+    {
+        if (queries) queries->Release();
+        if (readback) readback->Release();
+        *this = {};
+    }
+
+    bool begin()
+    {
+        if (unavailable) return false;
+        if (!queries)
+        {
+            D3D12_QUERY_HEAP_DESC q{};
+            q.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            q.Count = 8;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_READBACK;
+            hp.CreationNodeMask = hp.VisibleNodeMask = 1;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            d.Width = 8 * sizeof(UINT64);
+            d.Height = d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
+            d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(lfCore.direct_queue->GetTimestampFrequency(&hz)) || !hz ||
+                FAILED(lfCore.device->CreateQueryHeap(&q, IID_PPV_ARGS(&queries))) ||
+                FAILED(lfCore.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))))
+            {
+                release();
+                unavailable = true;
+                Trace("[DualGPU] NR GPU timing unavailable");
+                return false;
+            }
+        }
+        if (pending)
+        {
+            D3D12_RANGE range{0, 2 * pending * sizeof(UINT64)};
+            void *ptr = nullptr;
+            if (SUCCEEDED(readback->Map(0, &range, &ptr)))
+            {
+                const auto *ticks = static_cast<const UINT64 *>(ptr);
+                double ms[4]{};
+                for (UINT i = 0; i < pending; ++i)
+                    ms[i] = double(ticks[2*i+1] - ticks[2*i]) * 1000.0 / double(hz);
+                D3D12_RANGE written{};
+                readback->Unmap(0, &written);
+                static double total[4]{};
+                static UINT samples = 0, width = 0;
+                if (width != pending)
+                {
+                    width = pending;
+                    samples = 0;
+                }
+                for (UINT i = 0; i < 4; ++i) total[i] = samples ? total[i] + ms[i] : ms[i];
+                if (++samples == 60)
+                {
+                    Trace("[DualGPU] NR passes=%u GPU ms/pass (60 frames) %.3f %.3f %.3f %.3f",
+                          width, total[0]/60, total[1]/60, total[2]/60, total[3]/60);
+                    samples = 0;
+                }
+            }
+            pending = 0;
+        }
+        return true;
+    }
+
+    void stamp(UINT index)
+    {
+        lfCore.cmd->EndQuery(queries, D3D12_QUERY_TYPE_TIMESTAMP, index);
+    }
+};
+static NrPassTimer nrTimer;
+
 // The feature (temporal history), post-processing history and output picture
 // stay on the same direct queue, in source order. Rotate only NR-owned frame
 // data. FG reads pipe.picture after the final copy, never the private targets.
 struct NrSpare
 {
+    NrPassTimer timer;
+    ID3D12Resource *scratch = nullptr;
     ID3D12Resource *source = nullptr, *result = nullptr, *raw = nullptr;
     NVSDK_NGX_Parameter *params = nullptr;
     UINT64 mark = 0;
@@ -649,6 +742,8 @@ struct NrSpare
         if (source) source->Release();
         if (result) result->Release();
         if (raw) raw->Release();
+        if (scratch) scratch->Release();
+        timer.release();
         *this = {};
     }
 
@@ -660,7 +755,9 @@ struct NrSpare
         source = MakeTex(g.pic_w, g.pic_h, fmt, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         result = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         raw = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (!source || !result || !raw ||
+        if (g.created_passes > 1)
+            scratch = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (!source || !result || !raw || (g.created_passes > 1 && !scratch) ||
             NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&params)) || !params)
         {
             release();
@@ -676,6 +773,8 @@ struct NrSpare
         std::swap(source, g.source_copy);
         std::swap(result, g.result);
         std::swap(raw, g.raw);
+        std::swap(scratch, g.scratch);
+        std::swap(timer, nrTimer);
         std::swap(params, g.params);
         mark = g.last_fence;
         g.has_source_copy = false;
@@ -694,7 +793,7 @@ static struct NrRing
         if (disabled) return false;
         if (count) return true;
         if (!banks[0].ensure()) return false;
-        count = DualFrameRelay::enabled("NODIX_TRIPLE_NR") && banks[1].ensure() ? 2u : 1u;
+        count = NrBanksWanted() == 3 && banks[1].ensure() ? 2u : 1u;
         Trace("[DualGPU] NR banks=%u %ux%u, shared temporal feature", count+1, g.pic_w, g.pic_h);
         return true;
     }
@@ -708,6 +807,7 @@ static struct NrRing
     void release()
     {
         for (auto& bank : banks) bank.release();
+        nrTimer.release();
         next = count = 0;
         disabled = false;
     }
@@ -2070,9 +2170,16 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     // Native motion and depth are relay-slot resources. The estimator path
     // has a single mutable descriptor heap and must remain serialized.
     static const bool asyncNr = DualFrameRelay::enabled("NODIX_ASYNC_NR") || DualFrameRelay::enabled("NODIX_TRIPLE_NR");
-    const bool rotateNr = asyncNr && nr && !sr && !small_nr && !wait_gpu &&
+    static const unsigned requestedBanks = dlss5::NrBanksWanted();
+    static const bool multi = DualFrameRelay::enabled("NODIX_ASYNC_MULTIPASS");
+    static const bool ping = DualFrameRelay::enabled("NODIX_NR_PINGPONG");
+    static const bool profileNr = DualFrameRelay::enabled("NODIX_NR_PASS_TIMING");
+    const bool multiReady = nr && !sr && !small_nr && passes >= 2 && passes <= 4 &&
+        dlss5::g.scratch && dlss5::g.extras[passes-2];
+    const bool rotateNr = asyncNr && requestedBanks > 1 && nr && !sr && !small_nr && !wait_gpu &&
         nativeMotion && g_dlss5_depth.tex && !g_dlss5_depth_refused &&
-        passes == 1 && !reset && !dlss5::g.need_warmup && dlss5::spareNr.ensure();
+        (passes == 1 || (multi && multiReady)) &&
+        !reset && !dlss5::g.need_warmup && dlss5::spareNr.ensure();
     if (!dlss5::AcquireNrFrame(rotateNr)) return false;
 
     const float raw_intensity = std::clamp(smOpt.dlss5_intensity.load(), 0, 300) / 100.0f;
@@ -2145,9 +2252,16 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     ID3D12Resource *mv_tex = nativeMotion ? dualNrMotion :
         dlss5::PrepareDlss5Motion(nr_color, reset, from_source_copy);
     ID3D12Resource *nr_result = small_nr ? dlss5::g.net_out : (need_detail ? dlss5::g.raw : dlss5::g.result);
+    UINT timedPasses = 0;
 
     if (nr) // NODIX r138k: DLSS 5 itself (with only the upscaler asked, the network's input goes on as it is)
     {
+    // Choose parity so that the last pass lands directly in the postprocess target.
+    const bool pingPong = ping && multiReady;
+    auto *const finalTarget = nr_result;
+    auto *otherTarget = dlss5::g.scratch;
+    if (pingPong && (passes % 2 == 0)) std::swap(nr_result, otherTarget);
+    const bool resetExtras = reset || dlss5::g.need_warmup;
     dlss5::g.params->Reset();
     dlss5::g.params->Set("DLSSNR.Color", nr_color);
     dlss5::g.params->Set("DLSSNR.Output", nr_result);
@@ -2229,14 +2343,20 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         dlss5::g.params->Set("DLSSNR.Reset", 0u);
     }
 
+    const bool timing = profileNr && passes <= 4 && dlss5::nrTimer.begin();
     NVSDK_NGX_Result status = NVSDK_NGX_Result_Fail;
+    if (timing) dlss5::nrTimer.stamp(0);
     if (!dlss5::EvaluateGuarded(dlss5::g.evaluate, lfCore.cmd, dlss5::g.feature, dlss5::g.params, &status))
     {
         DropCommands();
         return false;
     }
 
+    if (timing) { dlss5::nrTimer.stamp(1); timedPasses = 1; }
     static unsigned dualNrChecks = 0;
+    if (dualNrChecks % 300 == 0)
+        Trace("[DualGPU] NR requested passes=%u active banks=%u pingpong=%d timing=%d",
+              passes, rotateNr ? dlss5::spareNr.count + 1 : 1u, int(pingPong), int(timing));
     if ((dualNrChecks++ % 300) == 0)
         Trace("[DualGPU] DLSS-NR LUID=%08X result=%08X native motion=%d depth=%d", (unsigned)lfCore.device->GetAdapterLuid().LowPart, (unsigned)status, (int)nativeMotion, depth_tex != nullptr);
     if (!NVSDK_NGX_FAILED(status) && passes > 1 && dlss5::g.scratch)
@@ -2246,10 +2366,11 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             D3D12_RESOURCE_BARRIER read = Barrier(nr_result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             lfCore.cmd->ResourceBarrier(1, &read);
             dlss5::g.params->Set("DLSSNR.Color", nr_result);
-            dlss5::g.params->Set("DLSSNR.Output", dlss5::g.scratch);
-            dlss5::g.params->Set("DLSSNR.Reset", reset ? 1u : 0u);
+            dlss5::g.params->Set("DLSSNR.Output", otherTarget);
+            dlss5::g.params->Set("DLSSNR.Reset", resetExtras ? 1u : 0u);
             dlss5::g.params->Set("DLSSNR.LocalToneStrength", 0.0f);
             NVSDK_NGX_Result extra_res = NVSDK_NGX_Result_Fail;
+            if (timing) dlss5::nrTimer.stamp(2*i+2);
             if (!dlss5::EvaluateGuarded(dlss5::g.evaluate, lfCore.cmd, dlss5::g.extras[i], dlss5::g.params, &extra_res))
             {
                 DropCommands();
@@ -2257,9 +2378,20 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             }
             if (NVSDK_NGX_FAILED(extra_res))
             {
+                static unsigned failures = 0;
+                if (failures++ % 120 == 0)
+                    Trace("[DualGPU] NR pass %u failed 0x%08X, retaining %u pass(es)", i+2, unsigned(extra_res), i+1);
                 D3D12_RESOURCE_BARRIER back = Barrier(nr_result, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 lfCore.cmd->ResourceBarrier(1, &back);
                 break;
+            }
+            if (timing) { dlss5::nrTimer.stamp(2*i+3); ++timedPasses; }
+            if (pingPong)
+            {
+                auto restore = Barrier(nr_result, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                lfCore.cmd->ResourceBarrier(1, &restore);
+                std::swap(nr_result, otherTarget);
+                continue;
             }
             D3D12_RESOURCE_BARRIER copy[] = {
                 Barrier(nr_result,        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -2275,6 +2407,19 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         }
     }
 
+    // Partial success can leave the last valid output in scratch.
+    if (pingPong && !NVSDK_NGX_FAILED(status) && nr_result != finalTarget)
+    {
+        D3D12_RESOURCE_BARRIER move[] = {
+            Barrier(nr_result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            Barrier(finalTarget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)
+        };
+        lfCore.cmd->ResourceBarrier(2, move);
+        lfCore.cmd->CopyResource(finalTarget, nr_result);
+        for (auto& b : move) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        lfCore.cmd->ResourceBarrier(2, move);
+        nr_result = finalTarget;
+    }
     if (depth_barrier)
     {
         D3D12_RESOURCE_BARRIER b = Barrier(depth_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depth_state);
@@ -2447,9 +2592,13 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     };
     lfCore.cmd->ResourceBarrier(_countof(copy_out), copy_out);
 
+    if (timedPasses)
+        lfCore.cmd->ResolveQueryData(dlss5::nrTimer.queries, D3D12_QUERY_TYPE_TIMESTAMP, 0,
+                                      2*timedPasses, dlss5::nrTimer.readback, 0);
     const UINT64 fence = CmdSubmit();
     if (!fence) return false;
     dlss5::g.last_fence = fence;
+    dlss5::nrTimer.pending = timedPasses;
     if (!wait_gpu) return true;
     if (!AwaitMark(lfCore.timeline, fence, 10000)) return false;
     dlss5::g.last_fence = 0;
