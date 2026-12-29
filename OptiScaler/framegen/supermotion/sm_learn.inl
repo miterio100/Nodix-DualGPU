@@ -1677,7 +1677,11 @@ static void LearnGame(HWND window, unsigned w, unsigned h)
             if (!QueryFullProcessImageNameW(handle, 0, program, &size)) program[0] = 0;
             CloseHandle(handle);
         }
-        GetWindowTextW(window, title, 160);
+        // Darner waits for swap-chain creation on its UI thread. Asking that
+        // thread for WM_GETTEXT synchronously here deadlocks initialization.
+        // The title is optional; the learning key uses the executable name.
+        if (process != GetCurrentProcessId() || GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId())
+            GetWindowTextW(window, title, 160);
     }
     const wchar_t *base = wcsrchr(program, L'\\');
     std::wstring name = base ? base + 1 : (program[0] ? program : L"game");
