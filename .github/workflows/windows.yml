@@ -44,7 +44,7 @@ jobs:
           if (!$dll) { throw "Missing Release DLL" }
           New-Item -ItemType Directory package | Out-Null
           Copy-Item $dll.FullName package/OptiScaler.dll
-          Copy-Item OptiScaler.ini,LICENSE,THIRD_PARTY.md,DUALGPU.md package/
+          Copy-Item OptiScaler.ini,LICENSE,THIRD_PARTY.md,DUALGPU.md,Test-DualGPU.ps1 package/
           Get-FileHash package/OptiScaler.dll
       - uses: actions/upload-artifact@v4
         with:

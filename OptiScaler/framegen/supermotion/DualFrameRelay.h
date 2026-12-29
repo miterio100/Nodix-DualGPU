@@ -1,5 +1,5 @@
 // DualGPU: transfer the frame before NR and FG. Based on lf_show_relay.inl.
-// All producers run on the game's direct queue, all consumers on SuperMotion's
+// The game packs on DIRECT, optionally exports on COPY, then consumes on SuperMotion's
 // direct queue. No render-device pointers escape into the neural renderer.
 #pragma once
 #include <wrl/client.h>
@@ -26,11 +26,11 @@ class DualFrameRelay
     {
         Ptr<ID3D12CommandAllocator> alloc;
         Ptr<ID3D12GraphicsCommandList> list;
-        bool begin(ID3D12Device* dev, HRESULT& lastError)
+        bool begin(ID3D12Device* dev, HRESULT& lastError, D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT)
         {
             if (!alloc) {
-                if (RELAY_FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)))) return false;
-                return RELAY_OK(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,alloc.Get(),nullptr,IID_PPV_ARGS(&list)));
+                if (RELAY_FAILED(dev->CreateCommandAllocator(type, IID_PPV_ARGS(&alloc)))) return false;
+                return RELAY_OK(dev->CreateCommandList(0,type,alloc.Get(),nullptr,IID_PPV_ARGS(&list)));
             }
             return list && RELAY_OK(alloc->Reset()) && RELAY_OK(list->Reset(alloc.Get(), nullptr));
         }
@@ -44,7 +44,9 @@ class DualFrameRelay
     {
         Ptr<Texture> motion;
         Ptr<ID3D12DescriptorHeap> views;
-        Commands send, receive;
+        Commands send, receive, copy;
+        Ptr<Texture> packed, ticks;
+        Ptr<ID3D12QueryHeap> queries;
         Ptr<ID3D12Heap> heaps[2];
         Ptr<Texture> buffer[2], local[Channels], source[Channels];
         UINT64 capacity = 0, mark = 0;
@@ -52,6 +54,44 @@ class DualFrameRelay
     Ptr<ID3D12Device> game, neural;
     Ptr<ID3D12Fence> ready, opened, consumed;
     UINT64 seq = 0;
+    Ptr<ID3D12CommandQueue> copier;
+    Ptr<ID3D12Fence> packedReady, rendered;
+    UINT64 frequency = 0;
+    unsigned samples = 0;
+    double packMs = 0;
+    bool asyncCopy = false;
+    // Read only after the receiver retired this slot. No CPU query wait.
+    bool prepareTiming(Slot& s, ID3D12CommandQueue* producer)
+    {
+        if (!rendered) return true;
+        if (!frequency && RELAY_FAILED(producer->GetTimestampFrequency(&frequency))) return false;
+        if (!s.queries) {
+            D3D12_QUERY_HEAP_DESC q{};
+            q.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP; q.Count=2;
+            D3D12_HEAP_PROPERTIES h{}; h.Type=D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; d.Width=16;
+            d.Height=d.DepthOrArraySize=d.MipLevels=d.SampleDesc.Count=1;
+            d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            return RELAY_OK(game->CreateQueryHeap(&q,IID_PPV_ARGS(&s.queries))) &&
+                RELAY_OK(game->CreateCommittedResource(&h,D3D12_HEAP_FLAG_NONE,&d,
+                    D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&s.ticks)));
+        }
+        void* p=nullptr;
+        D3D12_RANGE read{0,16}, none{};
+        if (RELAY_FAILED(s.ticks->Map(0,&read,&p))) return false;
+        const auto* t=static_cast<const UINT64*>(p);
+        if (frequency && t[1]>=t[0]) {
+            packMs+=1000.0*double(t[1]-t[0])/double(frequency);
+            ++samples;
+        }
+        s.ticks->Unmap(0,&none);
+        if (samples>=120) {
+            LOG_INFO("[DualGPU] direct send GPU avg {} ms (local packing only when COPY enabled), COPY={}",packMs/samples,asyncCopy);
+            samples=0; packMs=0;
+        }
+        return true;
+    }
     bool broken = false;
     bool hadDepth = false, hadVelocity = false;
     template<typename T> bool share(T* obj, Ptr<T>& other)
@@ -81,6 +121,12 @@ class DualFrameRelay
         for (unsigned i=0; i<2; ++i)
             if (RELAY_FAILED((i ? neural : game)->CreatePlacedResource(s.heaps[i].Get(),0,&d,D3D12_RESOURCE_STATE_COMMON,
                                                               nullptr,IID_PPV_ARGS(&s.buffer[i])))) return false;
+        if (asyncCopy) {
+            D3D12_HEAP_PROPERTIES hp{}; hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+            d.Flags=D3D12_RESOURCE_FLAG_NONE;
+            if (RELAY_FAILED(game->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,
+                D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&s.packed)))) return false;
+        }
         s.capacity = h.SizeInBytes;
         return true;
     }
@@ -215,10 +261,24 @@ public:
     bool init(ID3D12Device* src, ID3D12Device* dst)
     {
         game=src; neural=dst;
+        if (enabled("NODIX_SPLIT_FENCES") &&
+            RELAY_FAILED(src->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&rendered)))) return false;
+        if (enabled("NODIX_COPY_QUEUE")) {
+            D3D12_COMMAND_QUEUE_DESC d{}; d.Type=D3D12_COMMAND_LIST_TYPE_COPY;
+            asyncCopy=SUCCEEDED(src->CreateCommandQueue(&d,IID_PPV_ARGS(&copier))) &&
+                SUCCEEDED(src->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&packedReady)));
+            if (!asyncCopy) LOG_WARN("[DualGPU] COPY unavailable, using direct queue");
+        }
+        LOG_INFO("[DualGPU] split={} copy={} tripleLuma={} P95={} adaptive={}",rendered.Get()!=nullptr,
+            asyncCopy,enabled("NODIX_TRIPLE_LUMA"),enabled("NODIX_PACE_P95"),enabled("NODIX_ADAPTIVE_PRESENT"));
         return RELAY_OK(src->CreateFence(0,D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
                                          IID_PPV_ARGS(&ready))) && share(ready.Get(),opened) &&
             RELAY_OK(dst->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&consumed)));
     }
+    bool drainCopy() { return drain(copier.Get(),lastError); }
+    bool renderPending() const { return rendered && seq>1 && rendered->GetCompletedValue()<seq-1; }
+    bool sendPending() const { return seq>1 && ready->GetCompletedValue()<seq-1; }
+    bool splitActive() const { return rendered.Get()!=nullptr; }
     void reset()
     {
         for (auto& slot : slots) slot = Slot{};
@@ -292,12 +352,14 @@ public:
             total+=(bytes+511)&~UINT64(511);
         }
         if (!reserve(s,total) || !s.send.begin(game.Get(),lastError) || !s.receive.begin(neural.Get(),lastError)) return false;
+        if (!prepareTiming(s,producer)) return false;
         auto out=s.send.list.Get(); auto in=s.receive.list.Get();
+        if (rendered) out->EndQuery(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
         for (unsigned i=0;i<Channels;++i) {
             if (!input[i]) continue;
             D3D12_TEXTURE_COPY_LOCATION tex{}, shared{};
             tex.pResource=input[i]; tex.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            shared.pResource=s.buffer[0].Get(); shared.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            shared.pResource=asyncCopy ? s.packed.Get() : s.buffer[0].Get(); shared.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             shared.PlacedFootprint=fp[i];
             transition(out,input[i],states[i],D3D12_RESOURCE_STATE_COPY_SOURCE);
             out->CopyTextureRegion(&shared,0,0,0,&tex,nullptr);
@@ -310,10 +372,29 @@ public:
         }
         nrMotion=nullptr;
         if (!motion(s,data)) return false;
+        if (rendered) {
+            out->EndQuery(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+            out->ResolveQueryData(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,s.ticks.Get(),0);
+        }
         if (RELAY_FAILED(out->Close()) || RELAY_FAILED(in->Close())) return false;
-        s.send.run(producer);
+        // The producer restores all game textures before COPY can touch the
+        // private snapshot. Buffers decay to COMMON between submissions.
+        if (asyncCopy) {
+            if (!s.copy.begin(game.Get(),lastError,D3D12_COMMAND_LIST_TYPE_COPY)) return false;
+            s.copy.list->CopyBufferRegion(s.buffer[0].Get(),0,s.packed.Get(),0,total);
+            if (RELAY_FAILED(s.copy.list->Close())) return false;
+        }
         ++seq;
-        if (RELAY_FAILED(producer->Signal(ready.Get(),seq)) || RELAY_FAILED(consumer->Wait(opened.Get(),seq))) return false;
+        if (rendered && RELAY_FAILED(producer->Signal(rendered.Get(),seq))) return false;
+        s.send.run(producer);
+        auto* sender=producer;
+        if (asyncCopy) {
+            if (RELAY_FAILED(producer->Signal(packedReady.Get(),seq)) ||
+                RELAY_FAILED(copier->Wait(packedReady.Get(),seq))) return false;
+            sender=copier.Get();
+            s.copy.run(sender);
+        }
+        if (RELAY_FAILED(sender->Signal(ready.Get(),seq)) || RELAY_FAILED(consumer->Wait(opened.Get(),seq))) return false;
         s.receive.run(consumer);
         if (RELAY_FAILED(consumer->Signal(consumed.Get(),seq))) return false;
         s.mark=seq;

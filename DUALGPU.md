@@ -123,3 +123,31 @@ LF_PHASE=1 reports FG double buffered, prior pending and reuse waits over
 120 samples. Check prevFG, allocator waits, presenter decision waits,
 real cadence, generated cadence and capture-to-Present latency together.
 The 9.48 ms reference used 8 allocators with NR and luma batching enabled.
+
+## Present and transfer experiments
+
+Run from PowerShell after installing the DLL. The optional helper changes only
+the child process environment. Close the previous session before launching again.
+
+    .\Test-DualGPU.ps1 -Executable 'C:\path\game.exe' -Profile Base
+    .\Test-DualGPU.ps1 -Executable 'C:\path\game.exe' -Profile Copy,Luma
+    .\Test-DualGPU.ps1 -Executable 'C:\path\game.exe' -Profile All
+
+Use Base, Split, Luma, Copy, P95, Adaptive, All for the seven comparisons.
+The helper pins 8 allocators, async NR/FG, batched async luma and diagnostics.
+Keep native motion/depth, Low Latency on, fixed FG x2, QueueTarget 1 and
+Ultra Smooth off. All five flags default off and are read at startup.
+
+| Profile | Environment variable set to 1 | Effect |
+|---|---|---|
+| Split | NODIX_SPLIT_FENCES | Diagnostic render fence before packing and DIRECT timestamps around the send list. The existing cross-adapter fence still guards the receiver. |
+| Luma | NODIX_TRIPLE_LUMA | Enables deferred native luma with three descriptor/readback slots. Uses the newest completed sample and waits on saturation or reset. |
+| Copy | NODIX_COPY_QUEUE | Pack locally on DIRECT, then export on the game GPU COPY queue. Costs one extra buffer per slot. Falls back to DIRECT if the queue cannot be created. |
+| P95 | NODIX_PACE_P95 | Existing fixed 2x pacing control, subject to warmup and recovery above. |
+| Adaptive | NODIX_ADAPTIVE_PRESENT | Overlaps submission with the previous frame when just one prior game mark is pending. Keeps the game fence gate before return. |
+
+Check startup flags, deferred gate counts, game hold, pre-capture duration,
+sendOnly frequency, luma waits, missing frames and output cadence. DIRECT
+timestamps exclude the separate COPY queue. The gate can move across the
+capture stamp, so include pre-capture time when comparing latency. Do not
+add gate time twice. Measure identical 10 second windows after warmup.

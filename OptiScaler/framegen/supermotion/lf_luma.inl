@@ -88,6 +88,17 @@ static bool LumaStart(UINT width, UINT height)
                                               __uuidof(ID3D12Resource),
                                               reinterpret_cast<void **>(&lfLuma.readback))))
     { Trace("[luma] no read-back buffer"); return false; }
+    if (DualFrameRelay::enabled("NODIX_TRIPLE_LUMA") && Config::Instance()->DualGpu5080.value_or_default()) {
+        for (auto& slot : lfLuma.spare) {
+            if (FAILED(lfCore.device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&slot.convert))) ||
+                FAILED(lfCore.device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&slot.grey))) ||
+                FAILED(lfCore.device->CreateCommittedResource(&readback_heap,D3D12_HEAP_FLAG_NONE,
+                    &buf_desc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&slot.buffer)))) {
+                Trace("[DualGPU] triple luma allocation failed, using single readback");
+                break;
+            }
+        }
+    }
     lfLuma.mapped = true;
     Trace("[luma] %ux%u in use (%zu bytes, row %u)", width, height, need, lfLuma.pitch);
     return true;
@@ -96,6 +107,13 @@ static bool LumaStart(UINT width, UINT height)
 // Free the small luma.
 static void LumaStop()
 {
+    lfLuma.rotating = false;
+    for (auto& slot : lfLuma.spare) {
+        if (slot.grey) slot.grey->Release();
+        if (slot.convert) slot.convert->Release();
+        if (slot.buffer) slot.buffer->Release();
+        slot = {};
+    }
     lfLuma.haveSample = false;
     lfLuma.pendingReadback = 0; // In-process teardown drains the queue first.
     FlowLumaStop();
@@ -147,7 +165,7 @@ static bool LumaFromPicture(bool defer, bool joined)
     lfCore.cmd->SetComputeRootDescriptorTable(2, g1);
     lfCore.cmd->Dispatch((lfLuma.w + 7) / 8, (lfLuma.h + 7) / 8, 1);
 
-    if (FlowLumaReady(lfCap.w, lfCap.h))
+    if (!lfLuma.rotating && FlowLumaReady(lfCap.w, lfCap.h))
     {
         D3D12_CPU_DESCRIPTOR_HANDLE ocpu = lfLuma.flow_heap->GetCPUDescriptorHandleForHeapStart();
         lfCore.device->CreateShaderResourceView(lfCap.rgba, &view_desc, ocpu);
@@ -201,8 +219,7 @@ static bool LumaFromPicture(bool defer, bool joined)
     return defer || FinishLumaReadback();
 }
 
-// A single outstanding readback. Never map, reuse its storage or rewrite the
-// shader-visible descriptors until the queue has retired the previous dispatch.
+// Read only the selected slot after its timeline mark retires.
 static bool FinishLumaReadback()
 {
     const UINT64 fence = lfLuma.pendingReadback;
@@ -220,6 +237,43 @@ static bool FinishLumaReadback()
                mapped + static_cast<size_t>(y) * lfLuma.pitch, lfLuma.w);
     lfLuma.readback->Unmap(0, nullptr);
     lfLuma.haveSample = true;
+    return true;
+}
+
+// The active slot and both spares own separate descriptors and readbacks.
+// Their UAV is ordered by barriers on the same direct queue. With native
+// motion only the CPU analysis can lag. Never defer a reset or OFA fallback.
+static bool SelectLumaSlot(bool defer)
+{
+    if (!lfLuma.spare[1].buffer) return FinishLumaReadback();
+    lfLuma.rotating = defer;
+    auto select = [](unsigned index) {
+        if (!index) return;
+        auto& slot = lfLuma.spare[index-1];
+        std::swap(slot.convert, lfCap.swz_heap);
+        std::swap(slot.grey, lfLuma.heap);
+        std::swap(slot.buffer, lfLuma.readback);
+        std::swap(slot.mark, lfLuma.pendingReadback);
+    };
+    const UINT64 marks[] = {lfLuma.pendingReadback,lfLuma.spare[0].mark,lfLuma.spare[1].mark};
+    const UINT64 done = lfCore.timeline->GetCompletedValue();
+    if (done == UINT64_MAX) return false;
+    unsigned newest = 3, oldest = 3, freeSlot = 3;
+    for (unsigned i=0; i<3; ++i) {
+        if (!marks[i]) { freeSlot=i; continue; }
+        if (oldest==3 || marks[i]<marks[oldest]) oldest=i;
+        if ((!defer || marks[i]<=done) && (newest==3 || marks[i]>marks[newest])) newest=i;
+    }
+    if (oldest==3) return true;
+    if (newest==3 && freeSlot!=3) {
+        select(freeSlot); // Keep the previous CPU sample. No descriptors are overwritten.
+        return true;
+    }
+    const unsigned pick = newest==3 ? oldest : newest;
+    select(pick);
+    if (!FinishLumaReadback()) return false;
+    for (auto& slot : lfLuma.spare)
+        if (slot.mark<=marks[pick]) slot.mark=0;
     return true;
 }
 

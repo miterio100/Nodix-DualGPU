@@ -1229,9 +1229,9 @@ static void SwizzleBind(ID3D12Resource *from)
 // Run the channel-order pass from the bridge into the pipeline's picture.
 static bool SwizzleIntoPicture(Pipeline &pipe, bool deferLuma)
 {
-    if (!FinishLumaReadback()) return false;
     // Prime synchronously after startup, a resize or missing analysis data.
     deferLuma = deferLuma && lfLuma.haveSample && lfCap.has_frame && lfCap.luma_ok;
+    if (!SelectLumaSlot(deferLuma && !g_capture_joined)) return false;
     static ULONGLONG last_display_query = 0;
     if (GetTickCount64() - last_display_query > 1000 || last_display_query == 0)
     {

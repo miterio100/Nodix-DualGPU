@@ -78,6 +78,7 @@ static bool FlowLumaReady(UINT capture_w, UINT capture_h);
 static bool LumaPipelineReady();
 static bool LumaStart(UINT width, UINT height);
 static bool FinishLumaReadback();
+static bool SelectLumaSlot(bool defer);
 static bool LumaFromPicture(bool defer = false, bool joined = false);
 static bool CaptureDeviceReady();
 static HMONITOR MonitorByName(const wchar_t *name);

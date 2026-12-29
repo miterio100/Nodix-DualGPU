@@ -3889,7 +3889,7 @@ void SuperMotionSwapChain::DrainAllQueues()
     if (_relay)
     {
         // D3D12 fences without SHARED_CROSS_ADAPTER cannot span both devices.
-        if (!DualFrameRelay::drain(_gameQueue) || !DualFrameRelay::drain(_computeQueue) ||
+        if (!DualFrameRelay::drain(_gameQueue) || !_relay->drainCopy() || !DualFrameRelay::drain(_computeQueue) ||
             !DualFrameRelay::drain(_presentQueue))
             LOG_ERROR("[DualGPU] Queue drain failed");
         return;
@@ -4408,7 +4408,9 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     const UINT64 fv = ++_gameFenceVal;
     ID3D12Resource* picture = _buffers[completed];
     static const bool directColor = DualFrameRelay::enabled("NODIX_DIRECT_COLOR");
-    static const bool asyncLuma = DualFrameRelay::enabled("NODIX_ASYNC_LUMA");
+    static const bool asyncLuma = DualFrameRelay::enabled("NODIX_ASYNC_LUMA") ||
+                                  DualFrameRelay::enabled("NODIX_TRIPLE_LUMA");
+    static const bool adaptivePresent = DualFrameRelay::enabled("NODIX_ADAPTIVE_PRESENT");
     auto* bridge = directColor && lfCore.direct_queue == _computeQueue ? lfCap.bridge12 : nullptr;
     if (_relay && _relay->failed()) return _relay->failure();
     const bool profileRelay = _relay && PhasesOn();
@@ -4446,23 +4448,45 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     // (engine.log 22:28: every frame 56 - 74 ms after its moment, where the app's own presenter held 34 - 40). Held
     // here until the card has drawn the frame before - one frame on the card while the next is being made, as DXGI
     // with a frame latency of one; with Reflex running in the game it is already so and nothing is waited for.
-    {
+    // The render-only fence never grants resource reuse. If just the previous
+    // frame is outstanding, overlap the CPU's neural submission with its tail.
+    // Apply the same hard bound before returning to the game.
+    const bool lowLatency = smOpt.low_latency.load() != 0;
+    const UINT64 completedGame = lowLatency && fv>1 ? _gameFence->GetCompletedValue() : 0;
+    const bool lateGate = adaptivePresent && _relay && lowLatency && fv>1 &&
+                          completedGame == fv-2 && !g_opti_frame.reset;
+    if (_relay && _relay->splitActive() && fv>1) {
+        static unsigned seen=0, drawing=0, sending=0, behind=0;
+        const bool renderBusy=_relay->renderPending();
+        const bool transferBusy=_relay->sendPending();
+        drawing+=renderBusy;
+        sending+=!renderBusy && transferBusy;
+        behind+=lowLatency && completedGame<fv-2;
+        if (++seen==120) {
+            Trace("[DualGPU] previous frame at gate entry /120: rendering=%u sendOnly=%u backlog2plus=%u",
+                  drawing,sending,behind);
+            seen=drawing=sending=behind=0;
+        }
+    }
+    auto gate = [&]() -> HRESULT {
+        static unsigned deferredGates=0;
+        deferredGates+=lateGate;
         static double held = 0.0;
         static unsigned held_frames = 0, frames = 0;
         static ULONGLONG since = 0;
-        if (smOpt.low_latency.load() != 0 && fv > 1 && _gameFence->GetCompletedValue() < fv - 1)
+        if (lowLatency && fv > 1 && _gameFence->GetCompletedValue() < fv - 1)
         {
-            static HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (done != nullptr && SUCCEEDED(_gameFence->SetEventOnCompletion(fv - 1, done)))
-            {
-                LARGE_INTEGER a {}, b {}, f {};
-                QueryPerformanceCounter(&a);
-                WaitForSingleObject(done, 100);
-                QueryPerformanceCounter(&b);
-                QueryPerformanceFrequency(&f);
-                held += double(b.QuadPart - a.QuadPart) / double(f.QuadPart);
-                ++held_frames;
+            const double start = PhaseClock();
+            if (!AwaitMark(_gameFence, fv-1, 100)) {
+                const HRESULT reason = _device->GetDeviceRemovedReason();
+                Trace("[DualGPU] game fence %llu timed out or failed", fv-1);
+                if (FAILED(reason)) return reason;
+                // A slow frame must not permit early reuse. Retry with the
+                // same bounded wait as the relay's own slot retirement.
+                if (!AwaitMark(_gameFence, fv-1, 5000)) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
             }
+            held += (PhaseClock()-start)*0.001;
+            ++held_frames;
         }
         ++frames;
         const ULONGLONG tick = GetTickCount64();
@@ -4473,15 +4497,27 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
             Trace("[latency] the game held at its Present until the card drew its frame before: %u of %u frames, %.1f ms "
                   "each on average (Low Latency %s)", held_frames, frames, held_frames ? 1000.0 * held / held_frames : 0.0,
                   smOpt.low_latency.load() != 0 ? "on" : "off");
+            if (adaptivePresent) Trace("[DualGPU] deferred gate %u/%u", deferredGates,frames);
+            deferredGates=0;
             held = 0.0;
             held_frames = frames = 0;
             since = tick;
         }
+        return S_OK;
+    };
+    if (!lateGate) {
+        const HRESULT hr = gate();
+        if (FAILED(hr)) return hr;
     }
 
     // The direct receive list already restored bridge12 to COMMON. Keep the original copy for other layouts.
-    if (!CmdOpen())
+    if (!CmdOpen()) {
+        if (lateGate) {
+            const HRESULT hr = gate();
+            if (FAILED(hr)) return hr;
+        }
         return _real->Present(SyncInterval, Flags);
+    }
 
     if (!_relay || picture != lfCap.bridge12)
     {
@@ -4511,9 +4547,18 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     const bool deferLuma = _relay && asyncLuma && FgRequested() && g_opti_frame.valid &&
         g_opti_frame.velocity && g_opti_frame.depth && !g_opti_frame.reset && g_inproc_real_count > 0;
     DualMeasureScope measurement(profileRelay);
-    if (profileRelay) dualSample.capture = lfCap.stamp * 1000.0;
+    if (profileRelay) {
+        dualSample.capture = lfCap.stamp * 1000.0;
+        static double beforeStamp = 0.0;
+        static unsigned entered = 0;
+        beforeStamp += PhaseClock()-relayStart;
+        if (++entered==120) {
+            Trace("[DualGPU] before capture stamp from relay entry avg %.3f ms", beforeStamp/entered);
+            beforeStamp=0.0; entered=0;
+        }
+    }
     if (!SwizzleIntoPicture(g_inproc_pipe, deferLuma))
-        return S_OK;
+        return lateGate ? gate() : S_OK;
 
     if (profileRelay) dualSample.converted = PhaseClock();
     SourceSeen(false);
@@ -4646,7 +4691,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
                   lfCore.direct_queue == _computeQueue;
     ShowPassThrough(g_inproc_pipe);
     dualFgInput = false;
-    return S_OK;
+    return lateGate ? gate() : S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present1(UINT SyncInterval, UINT PresentFlags,
