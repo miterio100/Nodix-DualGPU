@@ -9,7 +9,9 @@ param(
     [string[]]$Transport,
     [switch]$TripleNR,
     [switch]$TripleFG,
-    [string]$GameArguments = ""
+    [string]$GameArguments = "",
+    [ValidateSet("On","Off")]
+    [string]$ReuseGuides
 )
 $ErrorActionPreference = "Stop"
 $file = Get-Item -LiteralPath $Executable
@@ -19,6 +21,10 @@ if ($Profile.Count -gt 1 -and ($Profile -contains "Base" -or $Profile -contains 
 }
 if (($TripleNR -or $TripleFG) -and $Profile -notcontains "All" -and $Profile -notcontains "Copy") {
     throw "Use Copy or All for the triple buffering profiles."
+}
+if ($ReuseGuides) {
+    if ($Transport) { throw "ReuseGuides selects Depth16 automatically. Omit Transport." }
+    $Transport = @("Depth16")
 }
 if ($Transport) {
     if ($Producer -or $Profile.Count -ne 1 -or $Profile[0] -ne "Copy" -or $TripleNR) {
@@ -41,6 +47,10 @@ $start.FileName = $file.FullName
 $start.WorkingDirectory = $file.DirectoryName
 $start.Arguments = $GameArguments
 $start.UseShellExecute = $false
+if ($ReuseGuides) {
+    $start.EnvironmentVariables["NODIX_REUSE_GUIDES"] = if ($ReuseGuides -eq "On") { "1" } else { "0" }
+    Write-Host "Depth16 + COPY + triple FG, guide reuse: $ReuseGuides"
+}
 $fixed = @{ NODIX_ALLOCATOR_RING=8; NODIX_BATCH_LUMA=1; NODIX_ASYNC_LUMA=1
     NODIX_TRIPLE_NR=[int]$TripleNR.IsPresent; NODIX_TRIPLE_FG=[int]$TripleFG.IsPresent
     NODIX_ASYNC_NR=1; NODIX_ASYNC_FG=1; SM_SERIAL=0; SM_PRESENT_CLEAR=0; LF_PHASE=1; SM_DIAG=1 }

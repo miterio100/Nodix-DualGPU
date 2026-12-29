@@ -697,6 +697,9 @@ bool SuperMotionFG_Dx12::Present()
             }
         }
 
+        // Never extend the lifetime of a ValidNow game surface by assuming
+        // its contents are still intact at Present. Only reuse our snapshots.
+        nativeData.ownedGuides = !gameOwn[0] && !gameOwn[1] && nativeData.velocity && nativeData.depth;
         if (!_uiCommandListResetted[fIndex] && !_scCommandListResetted[fIndex] &&
             !nativeData.hudless && !nativeData.ui && nativeData.velocity && nativeData.depth)
             _proxy->PlanRelayCapture(nativeData, _gameCommandQueue);

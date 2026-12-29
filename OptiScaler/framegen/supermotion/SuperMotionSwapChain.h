@@ -9,6 +9,7 @@
 struct SuperMotionNativeFrameData
 {
     bool relayMotion = false, relayDepth = false, relayBatch = false;
+    bool ownedGuides = false; // Both snapshots were made at upscaler evaluation.
     ID3D12Resource* velocity = nullptr;
     D3D12_RESOURCE_STATES velocityState = D3D12_RESOURCE_STATE_COMMON;
     UINT velocityWidth = 0;

@@ -19,6 +19,7 @@ struct Wire4090 {
         Params lanes[3]{};
         UINT prefix=16, extra=0;
         bool enabled=false;
+        bool depthWritten=false;
     };
     struct Pipe {
         Ref<ID3D12RootSignature> root;
@@ -105,6 +106,9 @@ void main(uint3 id:SV_DispatchThreadID) {
                 b.UAV.pResource=dst; cmd->ResourceBarrier(1,&b);
             }
             for (const auto& p:frame.lanes) {
+                // Depth already occupies its final byte range. The receiver
+                // must still decode all three lanes, including depth.
+                if (encode && frame.depthWritten && &p==&frame.lanes[2]) continue;
                 cmd->SetComputeRoot32BitConstants(2,7,&p,0);
                 cmd->Dispatch((p.width+255)/256,p.height,1);
             }

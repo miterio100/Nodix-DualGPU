@@ -138,6 +138,7 @@ class DualFrameRelay
         return true;
     }
     bool directMV=false, directZ=false, batch=false, cache=false, timing=false;
+    bool reuseGuides=false;
     Ptr<ID3D12RootSignature> zRoot;
     Ptr<ID3D12PipelineState> zPipe;
     bool setupZ()
@@ -153,6 +154,18 @@ cbuffer Layout : register(b0) { uint width,height,offsetBytes,pitch; };
 [numthreads(8,8,1)]
 void main(uint3 p:SV_DispatchThreadID) {
     if(p.x>=width || p.y>=height) return;
+#ifdef PACKED
+    // A zero pitch selects the tight Z16 wire lane. Each thread owns
+    // one DWORD, with the same pixel order as Wire4090's half encoder.
+    if (pitch==0) {
+        uint x=p.x*2;
+        if(x>=width) return;
+        uint lo=f32tof16(src.Load(int3(x,p.y,0)));
+        uint hi=f32tof16(src.Load(int3(x+1,p.y,0)));
+        dst.Store(offsetBytes+(p.y*width+x)*2,lo|(hi<<16));
+        return;
+    }
+#endif
     float z=src.Load(int3(p.xy,0));
 #ifdef PACKED
     dst.Store(offsetBytes+p.y*pitch+p.x*4,asuint(z));
@@ -191,7 +204,7 @@ void main(uint3 p:SV_DispatchThreadID) {
             D3D12_RESOURCE_STATE_COPY_SOURCE,nullptr,IID_PPV_ARGS(&dst)));
     }
     bool depth(Slot& s,ID3D12GraphicsCommandList* cmd,D3D12_RESOURCE_STATES state,
-               const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp)
+               const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp, const Wire4090::Params* z16)
     {
         D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,2,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
         if (!s.zViews && RELAY_FAILED(game->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&s.zViews)))) return false;
@@ -208,12 +221,12 @@ void main(uint3 p:SV_DispatchThreadID) {
         if (directZ) {
             u.ViewDimension=D3D12_UAV_DIMENSION_BUFFER; u.Format=DXGI_FORMAT_R32_TYPELESS;
             u.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
-            u.Buffer.NumElements=UINT(s.capacity/4);
+            u.Buffer.NumElements=UINT((z16?s.wire.capacity:s.capacity)/4);
         } else {
             if (!scratch(s.zTemp,s.local[2]->GetDesc(),true)) return false;
             u.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D; u.Format=DXGI_FORMAT_R32_FLOAT;
         }
-        auto* dst=directZ?s.packed.Get():s.zTemp.Get();
+        auto* dst=z16?s.wire.encoded.Get():(directZ?s.packed.Get():s.zTemp.Get());
         game->CreateUnorderedAccessView(dst,nullptr,&u,cpu);
         const auto rest=directZ?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_COPY_SOURCE;
         transition(cmd,src,state,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -222,9 +235,10 @@ void main(uint3 p:SV_DispatchThreadID) {
         cmd->SetDescriptorHeaps(1,heaps);
         cmd->SetComputeRootSignature(zRoot.Get()); cmd->SetPipelineState(zPipe.Get());
         cmd->SetComputeRootDescriptorTable(0,s.zViews->GetGPUDescriptorHandleForHeapStart());
-        const UINT sizes[]={fp.Footprint.Width,fp.Footprint.Height,UINT(fp.Offset),fp.Footprint.RowPitch};
+        const UINT sizes[]={fp.Footprint.Width,fp.Footprint.Height,z16?z16->wire:UINT(fp.Offset),z16?0u:fp.Footprint.RowPitch};
         cmd->SetComputeRoot32BitConstants(1,4,sizes,0);
-        cmd->Dispatch((sizes[0]+7)/8,(sizes[1]+7)/8,1);
+        const UINT threadsX=z16?sizes[0]/2:sizes[0];
+        cmd->Dispatch((threadsX+7)/8,(sizes[1]+7)/8,1);
         transition(cmd,dst,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,rest);
         transition(cmd,src,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,state);
         return true;
@@ -463,9 +477,16 @@ public:
         if (asyncCopy) codec.init(src,dst,enabled("NODIX_WIRE_Z16"),enabled("NODIX_WIRE_MV24"),enabled("NODIX_WIRE_COLOR"));
         directZ=asyncCopy && enabled("NODIX_PACK_DEPTH");
         batch=asyncCopy && enabled("NODIX_BATCH_CAPTURE");
+        // Preserve the independent legacy experiments. Otherwise use the
+        // receiver's existing history instead of a second Present snapshot.
+        char reuseFlag[8]{};
+        reuseGuides=asyncCopy && codec.ready && codec.z && !directMV && !directZ && !batch &&
+            (!GetEnvironmentVariableA("NODIX_REUSE_GUIDES",reuseFlag,sizeof(reuseFlag)) ||
+             enabled("NODIX_REUSE_GUIDES"));
+        if (reuseGuides) directZ=true;
         if ((directZ || batch) && !setupZ()) {
             LOG_WARN("[DualGPU] Depth pipeline unavailable, restoring legacy capture");
-            directZ=batch=false;
+            reuseGuides=directZ=batch=false;
         }
         LOG_INFO("[DualGPU] split={} copy={} tripleLuma={} P95={} adaptive={}",rendered.Get()!=nullptr,
             asyncCopy,enabled("NODIX_TRIPLE_LUMA"),enabled("NODIX_PACE_P95"),enabled("NODIX_ADAPTIVE_PRESENT"));
@@ -476,6 +497,7 @@ public:
     void plan(SuperMotionNativeFrameData& data) const
     {
         if (!asyncCopy || !(directMV || directZ || batch)) return;
+        if (reuseGuides && !data.ownedGuides) return;
         const auto v=data.velocity->GetDesc(), d=data.depth->GetDesc();
         if (v.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || v.SampleDesc.Count!=1 ||
             v.DepthOrArraySize!=1 || v.MipLevels!=1 ||
@@ -485,7 +507,8 @@ public:
             d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.MipLevels!=1 ||
             d.DepthOrArraySize!=1 || (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return;
         data.relayDepth=directZ;
-        data.relayBatch=batch;
+        data.relayBatch=batch || reuseGuides;
+        if (reuseGuides) data.relayMotion=true;
     }
     bool drainCopy() { return drain(copier.Get(),lastError); }
     bool renderPending() const { return rendered && seq>1 && rendered->GetCompletedValue()<seq-1; }
@@ -585,7 +608,11 @@ public:
                 LOG_INFO("[DualGPU] sampled wire bytes={} high byte varied={}",s.wire.lastPrefix+(varied?s.wire.lastTail:0), varied);
             }
         }
-        const auto wire=codec.plan(s.wire,game.Get(),neural.Get(),total,fp);
+        auto wire=codec.plan(s.wire,game.Get(),neural.Get(),total,fp);
+        wire.depthWritten=reuseGuides && data.relayDepth && wire.enabled && wire.lanes[2].mode==1;
+        if (reuseGuides && (seq==0 || seq%300==0))
+            LOG_INFO("[DualGPU] guide reuse: owned={} skipPresent={} fusedZ16={}",
+                     data.ownedGuides,data.relayMotion && data.relayDepth,wire.depthWritten);
         s.wire.lastPrefix=wire.prefix;
         s.wire.lastTail=wire.extra;
         if (seq%300==0 && (codec.z || codec.mv || codec.rgb))
@@ -600,7 +627,7 @@ public:
         auto* capture=separate?s.convert.list.Get():out;
         if (rendered) capture->EndQuery(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
         if (convertZ) {
-            if (!depth(s,capture,states[2],fp[2])) return false;
+            if (!depth(s,capture,states[2],fp[2],wire.depthWritten?&wire.lanes[2]:nullptr)) return false;
             if (!data.relayDepth) {
                 input[2]=s.zTemp.Get();
                 states[2]=D3D12_RESOURCE_STATE_COPY_SOURCE;
