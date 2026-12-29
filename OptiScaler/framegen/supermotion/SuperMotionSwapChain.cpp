@@ -4404,11 +4404,15 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     // Wait on GPU for the game's rendering + ImGui overlay into _buffers[completed]
     const UINT64 fv = ++_gameFenceVal;
     ID3D12Resource* picture = _buffers[completed];
+    if (_relay && _relay->failed()) return _relay->failure();
     if (_relay && !_relay->transfer(_gameQueue, _computeQueue, _presentQueue, _buffers[completed],
                                     picture, g_opti_frame))
     {
-        LOG_ERROR("[DualGPU] Transfer failed at frame {}; refusing foreign resources", fv);
-        return DXGI_ERROR_DEVICE_RESET;
+        const HRESULT src = _device->GetDeviceRemovedReason();
+        const HRESULT dst = _engineDevice->GetDeviceRemovedReason();
+        LOG_ERROR("[DualGPU] Transfer failed frame={} hr=0x{:08X} gameRemoved=0x{:08X} neuralRemoved=0x{:08X}",
+                  fv, (UINT)_relay->failure(), (UINT)src, (UINT)dst);
+        return _relay->failure();
     }
     if (FAILED(_gameQueue->Signal(_gameFence, fv)) || (!_relay && FAILED(lfCore.direct_queue->Wait(_gameFence, fv))))
         return _real->Present(SyncInterval, Flags);
