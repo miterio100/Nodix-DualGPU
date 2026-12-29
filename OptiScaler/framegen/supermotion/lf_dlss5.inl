@@ -633,6 +633,86 @@ static ID3D12Resource *MakeTex(UINT w, UINT hgt, DXGI_FORMAT fmt, bool uav, D3D1
     return r;
 }
 
+// The feature (temporal history), post-processing history and output picture
+// stay on the same direct queue, in source order. Rotate only NR-owned frame
+// data. FG reads pipe.picture after the final copy, never the private targets.
+struct NrSpare
+{
+    ID3D12Resource *source = nullptr, *result = nullptr, *raw = nullptr;
+    NVSDK_NGX_Parameter *params = nullptr;
+    UINT64 mark = 0;
+    bool disabled = false;
+
+    void release()
+    {
+        if (params) NVSDK_NGX_D3D12_DestroyParameters(params);
+        if (source) source->Release();
+        if (result) result->Release();
+        if (raw) raw->Release();
+        *this = {};
+    }
+
+    bool ensure()
+    {
+        if (disabled) return false;
+        if (params) return true;
+        const auto fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        source = MakeTex(g.pic_w, g.pic_h, fmt, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        result = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        raw = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (!source || !result || !raw ||
+            NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&params)) || !params)
+        {
+            release();
+            disabled = true;
+            Trace("[DualGPU] NR spare unavailable, using single buffer");
+            return false;
+        }
+        Trace("[DualGPU] NR double buffer ready %ux%u, shared temporal feature", g.pic_w, g.pic_h);
+        return true;
+    }
+
+    void rotate()
+    {
+        std::swap(source, g.source_copy);
+        std::swap(result, g.result);
+        std::swap(raw, g.raw);
+        std::swap(params, g.params);
+        mark = g.last_fence;
+        g.has_source_copy = false;
+    }
+};
+static NrSpare spareNr;
+
+// last_fence is a high-water mark on the shared timeline, including when
+// switching back to the synchronous path. Never reuse an unfinished slot.
+static bool AcquireNrFrame(bool rotate)
+{
+    const UINT64 retire = rotate ? spareNr.mark : g.last_fence;
+    if (!lfCore.timeline) return false;
+    const UINT64 done = lfCore.timeline->GetCompletedValue();
+    if (done == UINT64_MAX) return false;
+    if (dualMeasuring)
+    {
+        dualSample.nrDouble = rotate;
+        dualSample.nrOverlap = rotate && g.last_fence > done;
+        dualSample.nrSlotWait = rotate && retire > done;
+    }
+    if (retire > done)
+    {
+        const double startMs = dualMeasuring ? PhaseClock() : 0.0;
+        if (!AwaitMark(lfCore.timeline, retire, 10000) ||
+            lfCore.timeline->GetCompletedValue() == UINT64_MAX) return false;
+        if (dualMeasuring) dualSample.nr += PhaseClock() - startMs;
+    }
+    if (!rotate)
+    {
+        g.last_fence = 0;
+        spareNr.mark = 0;
+    }
+    return true;
+}
+
 static void CloseMotionTargets()
 {
     for (ID3D12Resource **r : { &g.mv_prev, &g.mv_pyramid, &g.mv_fields, &g.mv_tex, &g.mv_reverse, &g.mv_zero,
@@ -848,8 +928,10 @@ static bool EnsureRuntime()
     const unsigned ver = g_dlss5_dll_ver.load();
     if (g.dll_ver != ver)
     {
+        if (g.last_fence && !AcquireNrFrame(false)) return false;
         CmdDrain();
         g.last_fence = 0;
+        spareNr.release();
         ReleaseFeatures();
         if (g.params) { NVSDK_NGX_D3D12_DestroyParameters(g.params); g.params = nullptr; }
         if (g.module) { FreeLibrary(g.module); g.module = nullptr; }
@@ -1095,7 +1177,12 @@ static bool EnsurePipelineAndFeatures(UINT pic_w, UINT pic_h, UINT nw, UINT nh, 
     const bool size_changed = (g.pic_w != pic_w || g.pic_h != pic_h || g.nw != nw || g.nh != nh);
     const bool need_features = make_features && (!g.feature || g.created_nw != nw || g.created_nh != nh ||
                                 g.created_preset != preset || g.created_passes != passes);
-    if (size_changed || need_features) { CmdDrain(); g.last_fence = 0; }
+    if (size_changed || need_features)
+    {
+        if (!AcquireNrFrame(false)) return false;
+        CmdDrain();
+        spareNr.release();
+    }
 
     if (size_changed)
     {
@@ -1757,6 +1844,7 @@ static void Dlss5Close()
 {
     CmdDrain();
     dlss5::g.last_fence = 0;
+    dlss5::spareNr.release();
     dlss5::g.logged_co_nw = dlss5::g.logged_co_nh = 0;
     dlss5::ReleaseFeatures();
     dlss5::CloseTextures();
@@ -1946,13 +2034,15 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
 
     if (!dlss5::EnsurePipelineAndFeatures(pic_w, pic_h, nw, nh, preset, passes, nr)) return false;
     if (from_source_copy && !dlss5::g.has_source_copy) return true;
-    if (dlss5::g.last_fence)
-    {
-        const double waitStartMs = dualMeasuring ? PhaseClock() : 0.0;
-        if (!AwaitMark(lfCore.timeline, dlss5::g.last_fence, 10000)) return false;
-        if (dualMeasuring) dualSample.nr += PhaseClock() - waitStartMs;
-        dlss5::g.last_fence = 0;
-    }
+    const bool nativeMotion = dualNrMotion && !from_source_copy &&
+        dualNrMotion->GetDesc().Width == nw && dualNrMotion->GetDesc().Height == nh;
+    // Native motion and depth are relay-slot resources. The estimator path
+    // has a single mutable descriptor heap and must remain serialized.
+    static const bool asyncNr = DualFrameRelay::enabled("NODIX_ASYNC_NR");
+    const bool rotateNr = asyncNr && nr && !sr && !small_nr && !wait_gpu &&
+        nativeMotion && g_dlss5_depth.tex && !g_dlss5_depth_refused &&
+        passes == 1 && !reset && !dlss5::g.need_warmup && dlss5::spareNr.ensure();
+    if (!dlss5::AcquireNrFrame(rotateNr)) return false;
 
     const float raw_intensity = std::clamp(smOpt.dlss5_intensity.load(), 0, 300) / 100.0f;
     const float net_intensity = std::min(raw_intensity, 1.0f);
@@ -1975,6 +2065,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     const bool need_detail    = small_nr || halo_active || keep_colors > 0.0f || low_light > 0.0f || detail_gain > 1.0f;
 
     if (!CmdOpen()) return false;
+    if (rotateNr) dlss5::spareNr.rotate();
 
     if (!from_source_copy && nr)
     {
@@ -2018,10 +2109,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     }
 
     ID3D12Resource *nr_color = small_nr ? dlss5::g.net_in : dlss5::g.source_copy;
-    // Only use pixel-space vectors when the model consumes the full output.
     // A gap must not reuse the estimator's history from an older frame.
-    const bool nativeMotion = dualNrMotion && !from_source_copy &&
-        dualNrMotion->GetDesc().Width == nw && dualNrMotion->GetDesc().Height == nh;
     if (nativeMotion) dlss5::g.mv_have_prev = false;
     ID3D12Resource *mv_tex = nativeMotion ? dualNrMotion :
         dlss5::PrepareDlss5Motion(nr_color, reset, from_source_copy);
@@ -2171,7 +2259,12 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             Trace("[dlss5] it failed with the game's depth - DLSS 5 goes on without the depth");
         }
         const UINT64 f = CmdSubmit();
-        if (f) AwaitMark(lfCore.timeline, f, 5000);
+        if (f)
+        {
+            dlss5::g.last_fence = f;
+            if (AwaitMark(lfCore.timeline, f, 5000)) dlss5::g.last_fence = 0;
+        }
+        dlss5::spareNr.disabled = true;
         return false;
     }
     }
@@ -2325,11 +2418,9 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
 
     const UINT64 fence = CmdSubmit();
     if (!fence) return false;
-    if (!wait_gpu)
-    {
-        dlss5::g.last_fence = fence;
-        return true;
-    }
+    dlss5::g.last_fence = fence;
+    if (!wait_gpu) return true;
+    if (!AwaitMark(lfCore.timeline, fence, 10000)) return false;
     dlss5::g.last_fence = 0;
-    return AwaitMark(lfCore.timeline, fence, 10000);
+    return true;
 }

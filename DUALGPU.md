@@ -87,3 +87,21 @@ Keep NODIX_ASYNC_LUMA=1, SM_SERIAL=0, SM_PRESENT_CLEAR=0 and QueueTarget=1.
   builds inflated this value by 1000). Nested waits are included in CPU times.
   GPU timestamps are collected after retirement and may span adjacent windows.
   These durations do not measure end-to-end display latency.
+
+## Double-buffered neural rendering
+
+NODIX_ASYNC_NR=1 enables a second set of full-resolution color, raw and result
+textures with its own NGX parameters. Default off. Keep the same allocator
+ring and luma settings for an A/B comparison. The additional RGBA8 surfaces
+use about 57 MiB at 3440x1440 before alignment and driver overhead.
+
+The CPU can record the next NR evaluation while the previous one is pending.
+A single feature keeps temporal history in order on the 5080 direct queue.
+The slot fence covers the final copy to the FG input. Warm-up, resets, missing
+native motion/depth, scaled or multi-pass NR, and synchronous frames retain
+the original wait. An unavailable spare falls back to single buffering.
+
+With LF_PHASE=1 check NR double buffered, prior pending and slot waits every
+120 frames. Compare prevNR, prevFG, allocator waits, capture-to-ready, real
+cadence and presentation latency. A shorter prevNR wait alone may just move
+the stall to FG or command allocator reuse.
