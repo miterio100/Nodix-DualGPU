@@ -46,6 +46,12 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fxc.FullName /T cs_5_0 /E main /D DECODE=1 /Fo "$path.dec" $path
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $cache = Get-Content OptiScaler/framegen/supermotion/lf_edit_cache.inl -Raw
+          $shader = [regex]::Match($cache, '(?s)R"EC\((.*?)\)EC"')
+          if (!$shader.Success) { throw "Missing NR edit cache shader" }
+          $shader.Groups[1].Value | Set-Content $path -Encoding ascii
+          & $fxc.FullName /T cs_5_0 /E CSMain /Fo "$path.cache" $path
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Compile Release x64
         shell: cmd
         run: msbuild OptiScaler.sln /m:2 /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:PostBuildEventUseInBuild=false /v:minimal

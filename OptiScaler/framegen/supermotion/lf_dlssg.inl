@@ -220,7 +220,7 @@ static const FgPairOptions& FgPairPolicy()
             number("NODIX_PENDING_COOLDOWN", 120, 0, 600),
             number("NODIX_EXPIRY_GRACE_PERCENT", 25, 0, 50),
             number("NODIX_REAL_FIFO", 1, 0, 1) != 0,
-            number("NODIX_ASYNC_RESCUE", 1, 0, 1) != 0
+            number("NODIX_ASYNC_RESCUE", 0, 0, 1) != 0
         };
     }();
     return options;

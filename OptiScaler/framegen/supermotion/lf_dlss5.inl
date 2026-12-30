@@ -909,6 +909,7 @@ static void CloseTextures()
     CloseMotionTargets();
 }
 
+#include "lf_edit_cache.inl"
 static bool EnsureShaders()
 {
     if (g.shaders_ready) return true;
@@ -988,6 +989,13 @@ static bool EnsureShaders()
         return SUCCEEDED(lfCore.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void **>(out)));
     };
 
+    if (EditCache::enabled()) {
+        auto* cs = build_shader(kEditHlsl,sizeof(kEditHlsl)-1,"nodix_edit.hlsl");
+        if (!make_rs_pso(7,6,4,true,cs,&editCache.root,&editCache.pso) ||
+            !make_heap(GpuCore::kRing*20,&editCache.heap))
+            Trace("[EditCache] pipeline unavailable, using full NR");
+        if (cs) cs->Release();
+    }
     ID3DBlob *c_resize  = build_shader(kResizeFineHlsl, sizeof(kResizeFineHlsl) - 1, "dlss5_resize.hlsl");
     ID3DBlob *c_detail  = build_shader(kDetailHlsl, sizeof(kDetailHlsl) - 1, "dlss5_detail.hlsl");
     ID3DBlob *c_hblur   = build_shader(kHaloBlurHlsl, sizeof(kHaloBlurHlsl) - 1, "dlss5_haloblur.hlsl");
@@ -1319,6 +1327,7 @@ static bool EnsurePipelineAndFeatures(UINT pic_w, UINT pic_h, UINT nw, UINT nh, 
     {
         if (!AcquireNrFrame(false)) return false;
         CmdDrain();
+        editCache.clear();
         spareNr.release();
     }
 
@@ -1987,6 +1996,10 @@ static void Dlss5Close()
     dlss5::ReleaseFeatures();
     dlss5::CloseTextures();
     auto rel = [](auto *&ptr) { if (ptr) { ptr->Release(); ptr = nullptr; } };
+    dlss5::editCache.clear();
+    rel(dlss5::editCache.heap);
+    rel(dlss5::editCache.pso);
+    rel(dlss5::editCache.root);
     rel(dlss5::g.mv_heap);
     rel(dlss5::g.settle_luma_pso);
     rel(dlss5::g.settle_pso);
@@ -2356,6 +2369,31 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         dlss5::g.params->Set("DLSSNR.Reset", 0u);
     }
 
+    auto& ec = dlss5::editCache;
+    const auto zd = depth_tex ? depth_tex->GetDesc() : D3D12_RESOURCE_DESC{};
+    const bool useEdit = dlss5::EditCache::enabled() && nativeMotion && pingPong &&
+        preset == 0 && passes == 3 && !sr && !resetExtras && depth_tex &&
+        (zd.Format == DXGI_FORMAT_R32_FLOAT || zd.Format == DXGI_FORMAT_R16_FLOAT) &&
+        !(zd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+        g_dlss5_depth.w && g_dlss5_depth.h && g_dlss5_depth.w <= zd.Width &&
+        g_dlss5_depth.h <= zd.Height && ec.ensure(nw,nh);
+    const bool continuous = useEdit && ec.updateSettings() && ec.valid && ec.last+1 == g_inproc_real_count &&
+        ec.zw == g_dlss5_depth.w && ec.zh == g_dlss5_depth.h && ec.inverted == UINT(g_dlss5_depth.inverted);
+    const bool cached = continuous && !ec.skipped;
+    const bool compose = continuous && ec.skipped;
+    if (ec.skipped && !compose) {
+        dlss5::g.params->Set("DLSSNR.Reset", 1u);
+    }
+    const bool resetHistory = resetExtras || (ec.skipped && !compose);
+    ec.valid = false;
+    ec.zw=g_dlss5_depth.w; ec.zh=g_dlss5_depth.h; ec.inverted=UINT(g_dlss5_depth.inverted);
+    if (cached) {
+        ec.dispatch(1,nr_color,mv_tex,depth_tex,nullptr,finalTarget,false);
+    } else {
+    if (compose) {
+        ec.dispatch(2,nr_color,mv_tex,depth_tex,nullptr,nullptr,false);
+        dlss5::g.params->Set("DLSSNR.MVec",ec.combined);
+    }
     const bool timing = profileNr && passes <= 4 && dlss5::nrTimer.begin();
     NVSDK_NGX_Result status = NVSDK_NGX_Result_Fail;
     if (timing) dlss5::nrTimer.stamp(0);
@@ -2381,7 +2419,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             lfCore.cmd->ResourceBarrier(1, &read);
             dlss5::g.params->Set("DLSSNR.Color", nr_result);
             dlss5::g.params->Set("DLSSNR.Output", otherTarget);
-            dlss5::g.params->Set("DLSSNR.Reset", resetExtras ? 1u : 0u);
+            dlss5::g.params->Set("DLSSNR.Reset", resetHistory ? 1u : 0u);
             dlss5::g.params->Set("DLSSNR.LocalToneStrength", 0.0f);
             NVSDK_NGX_Result extra_res = NVSDK_NGX_Result_Fail;
             if (timing) dlss5::nrTimer.stamp(2*i+2);
@@ -2433,6 +2471,11 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             loggedFrames=partialFrames=submittedPasses=0;
         }
     }
+    if (useEdit && acceptedPasses == passes && !NVSDK_NGX_FAILED(status)) {
+        ec.dispatch(0,nr_color,mv_tex,depth_tex,nr_result,otherTarget,compose);
+        if (compose) nr_result=otherTarget;
+        ec.valid=true;
+    }
     // Partial success can leave the last valid output in scratch.
     if (pingPong && !NVSDK_NGX_FAILED(status) && nr_result != finalTarget)
     {
@@ -2446,14 +2489,12 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         lfCore.cmd->ResourceBarrier(2, move);
         nr_result = finalTarget;
     }
-    if (depth_barrier)
-    {
-        D3D12_RESOURCE_BARRIER b = Barrier(depth_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depth_state);
-        lfCore.cmd->ResourceBarrier(1, &b);
-    }
-
     if (NVSDK_NGX_FAILED(status))
     {
+        if (depth_barrier) {
+            auto b=Barrier(depth_tex,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,depth_state);
+            lfCore.cmd->ResourceBarrier(1,&b);
+        }
         Trace("[dlss5] EvaluateFeature failed 0x%08X (%s)", (unsigned)status, NgxCodeText(status));
         if (depth_tex != nullptr && !g_dlss5_depth_refused)
         {
@@ -2468,6 +2509,19 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         }
         dlss5::spareNr.disabled = true;
         return false;
+    }
+    } // full evaluation
+    if (depth_barrier) {
+        auto b=Barrier(depth_tex,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,depth_state);
+        lfCore.cmd->ResourceBarrier(1,&b);
+    }
+    ec.skipped=cached;
+    ec.valid=ec.valid || cached;
+    ec.last=g_inproc_real_count;
+    if (ec.valid) {
+        if (cached) ++ec.hits; else ++ec.refreshes;
+        if ((ec.hits+ec.refreshes)%120==0)
+            Trace("[EditCache] model=A passes=3 interval=2 refresh=%u reuse=%u",ec.refreshes,ec.hits);
     }
     }
 
@@ -2622,7 +2676,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         lfCore.cmd->ResolveQueryData(dlss5::nrTimer.queries, D3D12_QUERY_TYPE_TIMESTAMP, 0,
                                       2*timedPasses, dlss5::nrTimer.readback, 0);
     const UINT64 fence = CmdSubmit();
-    if (!fence) return false;
+    if (!fence) { dlss5::editCache.valid=false; return false; }
     dlss5::g.last_fence = fence;
     dlss5::nrTimer.submittedMark = fence;
     dlss5::nrTimer.pending = timedPasses;

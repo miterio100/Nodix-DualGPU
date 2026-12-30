@@ -20,7 +20,8 @@ param(
     [string[]]$PlanePath,
     [ValidateSet("A","B")][string]$NrModel,
     [ValidateRange(1,3)][int]$NrPasses,
-    [ValidateSet("Legacy","Fifo","Async")][string]$Presenter="Async",
+    [ValidateSet("Legacy","Fifo","Async")][string]$Presenter="Fifo",
+    [ValidateSet("On","Off")][string]$EditCache="On",
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
@@ -152,6 +153,7 @@ if ($PlanePath) {
         $start.EnvironmentVariables[$planes[$key]]=if ($PlanePath -contains "All" -or $PlanePath -contains $key) { "1" } else { "0" }
     }
 }
+$start.EnvironmentVariables["NODIX_NR_EDIT_CACHE"] = if ($EditCache -eq "On") { "1" } else { "0" }
 $start.EnvironmentVariables["NODIX_REAL_FIFO"] = if ($Presenter -eq "Legacy") { "0" } else { "1" }
 $start.EnvironmentVariables["NODIX_ASYNC_RESCUE"] = if ($Presenter -eq "Async") { "1" } else { "0" }
 if ($NrModel) { $start.EnvironmentVariables["NODIX_NR_MODEL"]=$NrModel.ToUpperInvariant() }

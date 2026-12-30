@@ -364,11 +364,34 @@ image quality or presentation. Measure real FPS separately from generated FPS.
 
 ## Real-frame recovery in the dual NGX 2x presenter
 
+### Receiver NR edit cache
+
+NODIX_NR_EDIT_CACHE=1 (default) or Test-DualGPU.ps1 -EditCache On enables
+interval two for model A, three passes with full-size native motion and
+readable depth at 100% resolution. Use -EditCache Off or NODIX_NR_EDIT_CACHE=0
+for the control. Restart between runs. The standalone game launcher sets
+the model and passes. Keep dlss5_scale=100 in the engine.
+
+Inspired by https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass
+revision 05f8611, this implementation is limited to one carried frame.
+The receiver records a log-ratio edit using an SDR gamma approximation.
+On alternate frames the current picture receives that edit with motion,
+depth and brightness rejection. Rejected pixels retain current base colour.
+On refresh, only NR gets two-frame motion. FG keeps single-frame motion.
+The new edit blends with the reprojected one where trusted. Five history
+textures use 36 bytes/pixel. A cut, reset, gap or missing guide breaks history.
+Look for [EditCache] refresh/reuse counts every 120 eligible frames.
+NR pass timestamps only measure evaluations. Include the cached frame and
+presentation costs when comparing throughput. Inspect hair, UI, silhouettes
+and fast turns for ghosting or flicker before adopting a performance result.
+
+### Presentation profiles
+
 Receiver COPY, A, three full-resolution passes. Keep the same engine scale in all comparisons.
 Use Test-DualGPU.ps1 with -TripleNR -TripleFG -Presenter Legacy, Fifo or Async
 (one value per launch). Leave -GpuDiagnostics off for performance runs. It forces
 a blocking timestamp readback on every presenter draw, including the control.
-The production defaults are NODIX_REAL_FIFO=1 and NODIX_ASYNC_RESCUE=1.
+The production defaults are NODIX_REAL_FIFO=1 and NODIX_ASYNC_RESCUE=0 (Fifo).
 Legacy disables both. Fifo enables the first only. Async enables both.
 
 The deadline applies to the synthetic image. Select the oldest real image, drain

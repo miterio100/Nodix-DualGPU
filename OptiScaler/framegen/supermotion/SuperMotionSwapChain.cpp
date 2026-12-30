@@ -193,6 +193,7 @@ static NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, con
 #include <dlssnr/DlssNr_CompatibilityRuntime.h>
 static void LoopBeat(); // (sm_loop.inl)
 static ID3D12Resource* dualNrMotion = nullptr;
+static unsigned g_inproc_real_count = 0;
 #include "lf_dlss5.inl"   // NODIX: the engine's DLSS 5 on the picture (DX9 bridge, no upscaler call there)
 #include "lf_show.inl"
 #include "xe_mfg.inl"
@@ -209,7 +210,6 @@ static UINT g_inproc_h = 0;
 static DXGI_FORMAT g_inproc_format = DXGI_FORMAT_UNKNOWN;
 static int g_inproc_flow_share = 0;
 static UINT g_inproc_pic_scale = 1;
-static unsigned g_inproc_real_count = 0;
 static ULONGLONG g_inproc_fps_tick = 0;
 static std::mutex g_inproc_mutex;
 
