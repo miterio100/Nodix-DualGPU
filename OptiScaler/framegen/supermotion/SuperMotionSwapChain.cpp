@@ -3993,7 +3993,9 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
 
         lfCore.active_ring = _relay ? DualAllocatorCount() : 3;
         if (_relay) Trace("[DualGPU] allocator ring=%d batch luma requested=%d", lfCore.active_ring, int(DualBatchLuma()));
-        for (int i = 0; i < lfCore.active_ring; ++i)
+        lfCore.recycle_slots = _relay && QpPipeline().recycle ?
+            std::min(2, GpuCore::kRing - lfCore.active_ring) : 0;
+        for (int i = 0; i < lfCore.active_ring + lfCore.recycle_slots; ++i)
         {
             if (FAILED(_engineDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&lfCore.allocators[i]))))
                 return false;
@@ -4791,7 +4793,10 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
 
     dualFgInput = _relay && nativeMVs && g_opti_frame.depth && !g_opti_frame.reset &&
                   lfCore.direct_queue == _computeQueue;
+    dualFgReset = _relay && nativeMVs && g_opti_frame.depth && restart &&
+                  lfCore.direct_queue == _computeQueue;
     ShowPassThrough(g_inproc_pipe);
+    dualFgReset = false;
     dualFgInput = false;
     if (qpAdmission && generating && !g_fg.stop && !g_fg.failed && lfCore.timeline) {
         const double from = LatencyNow();

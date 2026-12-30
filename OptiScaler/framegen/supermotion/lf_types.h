@@ -11,8 +11,9 @@ struct GpuCore
     ID3D12CommandQueue        *direct_queue;
     ID3D12CommandQueue        *show_queue;      // the output window's own (lf_gpu_core.inl)
     ID3D12GraphicsCommandList *cmd;
-    static const int           kRing = 8; // storage capacity, not queued frames
+    static const int           kRing = 10; // up to eight regular allocators plus two overflow slots
     int                        active_ring;
+    int                        recycle_slots;
     ID3D12CommandAllocator    *allocators[kRing];
     UINT64                     allocator_mark[kRing];
     int                        ring_slot;

@@ -187,6 +187,7 @@ static bool GpuCoreStart()
     Trace("[card] D3D12 device up");
 
     lfCore.active_ring = 3;
+    lfCore.recycle_slots = 0;
     for (int i = 0; i < lfCore.active_ring; ++i)
         lfCore.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
                                       reinterpret_cast<void **>(&lfCore.allocators[i]));
@@ -260,6 +261,18 @@ static bool CmdOpen()
 {
     if (lfRun.gpu_lost || lfCore.cmd == nullptr) return false;
     if (g_cmd_carried) { g_cmd_carried = false; return true; }
+    if (lfCore.recycle_slots && lfCore.allocator_mark[lfCore.ring_slot]) {
+        const UINT64 done = lfCore.timeline->GetCompletedValue();
+        if (done == UINT64_MAX) return false;
+        if (lfCore.allocator_mark[lfCore.ring_slot] > done) {
+            const int head = lfCore.ring_slot;
+            lfCore.ring_slot = NodixQueuePace::RecycleSlot(lfCore.allocator_mark, head,
+                lfCore.active_ring + lfCore.recycle_slots, done);
+            static unsigned reused = 0;
+            if (PhasesOn() && lfCore.allocator_mark[lfCore.ring_slot] <= done && ++reused % 120 == 1)
+                Trace("[QP] recycled=%u slot=%d->%d done=%llu", reused, head, lfCore.ring_slot, done);
+        }
+    }
     const int slot = lfCore.ring_slot;
     const UINT64 done_mark = lfCore.allocator_mark[slot];
     if (done_mark != 0 && lfCore.timeline->GetCompletedValue() < done_mark)

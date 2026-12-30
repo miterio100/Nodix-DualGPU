@@ -2208,7 +2208,11 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     const bool rotateNr = asyncNr && requestedBanks > 1 && nr && !sr && !small_nr && !wait_gpu &&
         nativeMotion && g_dlss5_depth.tex && !g_dlss5_depth_refused &&
         (passes == 1 || (multi && multiReady)) &&
-        !reset && !dlss5::g.need_warmup && dlss5::spareNr.ensure();
+        // Reset temporal history on the GPU as usual. Only established
+        // relay banks can avoid draining every outstanding submission.
+        (!reset || (QpPipeline().history && dlss5::spareNr.count && !dlss5::spareNr.disabled)) &&
+        !dlss5::g.need_warmup && dlss5::spareNr.ensure();
+    if (reset && QpPipeline().history) Trace("[QP] NR reset rotate=%d", int(rotateNr));
     if (!dlss5::AcquireNrFrame(rotateNr)) return false;
 
     const float raw_intensity = std::clamp(smOpt.dlss5_intensity.load(), 0, 300) / 100.0f;

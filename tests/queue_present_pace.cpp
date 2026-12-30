@@ -32,6 +32,18 @@ int main() {
     assert(close(Recover(1.+step,1.,1.,step),1.+step));
     assert(close(Recover(1.,1.,1.,step),1.+step*.55));
     assert(close(Recover(1.,1.,1.1,step),1.));
+    const unsigned marks[] = {10,11,12,9,0};
+    assert(RecycleSlot(marks,0,5,8u)==4);
+    assert(RecycleSlot(marks,0,4,8u)==3);
+    assert(RecycleSlot(marks,0,4,10u)==0);
+    assert(StableDepth(29,.026,.027,true,false)==30);
+    assert(!StableDepth(35,.055,.027,true,false));
+    assert(!StableDepth(35,.026,.027,false,false));
+    assert(!StableDepth(35,.026,.027,true,true));
+    assert(close(FastDue(1.014,1.,1.001,.014,.01),1.012));
+    assert(close(FastDue(1.012,1.,1.001,.014,.01),1.0112));
+    assert(close(FastDue(1.014,1.,1.015,.014,.01),1.014));
+    assert(close(FastDue(1.014,1.,1.001,.014,0.),1.014));
     Margin margin;
     for(int i=0;i<100;++i) {
         const double a=margin.update(0.,step);

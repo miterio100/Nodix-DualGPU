@@ -31,10 +31,17 @@ param(
     [string[]]$QueueStability,
     [ValidateSet("Base","Waitable","Credit","Expiry","Recovery","Diagnostics","All")]
     [string[]]$QueueDisplay,
+    [ValidateSet("Base","History","Collect","Recycle","Depth","FastPace","All")]
+    [string[]]$QueuePipeline,
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if ($QueuePipeline) {
+    if ($QueueDisplay -and ($QueueDisplay.Count -ne 1 -or $QueueDisplay[0] -ne "Base")) { throw "QueuePipeline requires QueueDisplay Base." }
+    if ($QueuePipeline.Count -gt 1 -and ($QueuePipeline -contains "Base" -or $QueuePipeline -contains "All")) { throw "Use Base or All alone." }
+    $QueueDisplay=@("Base")
+}
 if ($QueueDisplay) {
     if ($QueueStability -and ($QueueStability.Count -ne 1 -or $QueueStability[0] -ne "TwoPairs")) { throw "QueueDisplay requires TwoPairs alone." }
     if ($QueueDisplay.Count -gt 1 -and ($QueueDisplay -contains "Base" -or $QueueDisplay -contains "All")) { throw "Use Base or All alone." }
@@ -223,6 +230,10 @@ if ($QueueDisplay) {
     foreach ($key in $displayFlags.Keys) {
         $start.EnvironmentVariables["NODIX_QP_$($displayFlags[$key])"] = if ($QueueDisplay -contains "All" -or $QueueDisplay -contains $key) { "1" } else { "0" }
     }
+}
+$pipeFlags=@{History="ASYNC_HISTORY";Collect="SELECTIVE_COLLECT";Recycle="RECYCLE";Depth="ADAPTIVE_DEPTH";FastPace="FAST_PACE"}
+foreach($key in $pipeFlags.Keys) {
+    $start.EnvironmentVariables["NODIX_QP_$($pipeFlags[$key])"] = if ($QueuePipeline -contains "All" -or $QueuePipeline -contains $key) { "1" } else { "0" }
 }
 if ($Preview) {
     $start.EnvironmentVariables.GetEnumerator() | Where-Object Key -Match '^(NODIX_|SM_|LF_PHASE$)' |

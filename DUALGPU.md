@@ -536,3 +536,26 @@ until Present. On a long wait compare probeDone with prior and dependency.
 Below prior, earlier work is outstanding. Between the marks the producer
 dependency has not retired. At or above dependency, check the draw completion
 and Present calls. Diagnostic signals add work, so measure separately.
+
+### QueuePipeline reset experiments
+
+Use Test-DualGPU.ps1 -Executable <path-to-exe> -QueuePipeline Base -Preview
+to inspect the environment. Remove -Preview to launch. Run each profile in
+a fresh process. All use QueuePresent, Split, TwoPairs, FIFO, Receiver COPY,
+ViT Reuse, interval 1 and model A with three full-resolution passes.
+Base disables all five experiments. All enables all five. For a subset
+supply an array such as -QueuePipeline History,Collect in PowerShell.
+
+| Profile | Environment switch | Behavior |
+| --- | --- | --- |
+| History | NODIX_QP_ASYNC_HISTORY | Rotate established native NR banks on a cut while still resetting NGX history. |
+| Collect | NODIX_QP_SELECTIVE_COLLECT | Retire just the current FG bank on eligible native 2x resets. Keep the boundary real-only. |
+| Recycle | NODIX_QP_RECYCLE | Search completed allocators including two overflow slots before waiting on the oldest mark. |
+| Depth | NODIX_QP_ADAPTIVE_DEPTH | Try one pending pair after 30 steady GPU-busy samples. Back off on starvation or losses. |
+| FastPace | NODIX_QP_FAST_PACE | Keep the learned delay through a cut and avoid learning the hitch for six queued pairs. Advance scheduled output by up to 2 ms toward an internal 87 ms target. |
+
+All switches default off. Compare the same cut and steady scene separately.
+Look for [QP] reset, recycle, depth and recovery messages. A profile that
+never hits its eligibility conditions cannot establish a performance gain.
+Report real and interpolated counts separately, excluding startup and exit.
+The internal delay excludes screen scanout and input sampling.

@@ -20,6 +20,31 @@ inline double Recover(double nominal, double previous, double now, double step) 
     return std::max(nominal, previous + gap);
 }
 
+// Only reuse a retired allocator. If all are busy wait on the oldest mark.
+template<class T>
+inline int RecycleSlot(const T* marks, int head, int count, T done) {
+    int oldest = head;
+    for (int i = 0; i < count; ++i) {
+        const int slot = (head + i) % count;
+        if (marks[slot] <= done) return slot;
+        if (marks[slot] < marks[oldest]) oldest = slot;
+    }
+    return oldest;
+}
+
+inline unsigned StableDepth(unsigned frames, double dt, double period, bool busy, bool trouble) {
+    if (!busy || trouble || period < .020 || period > .033 ||
+        dt < .65 * period || dt > 1.25 * period) return 0;
+    return std::min(60u, frames + 1);
+}
+
+// Spend at most 2 ms per flip of excess latency, preserving phase spacing.
+inline double FastDue(double due, double previous, double now, double step, double excess) {
+    if (previous <= 0. || step <= 0. || now < previous || due <= now || excess <= 0.) return due;
+    const double early = std::min({.002, step * .15, excess});
+    return std::min(due, std::max(previous + step * .80, due - early));
+}
+
 inline bool CanQueue(unsigned held, bool twoPairs) {
     return held < (twoPairs ? 2u : 1u);
 }

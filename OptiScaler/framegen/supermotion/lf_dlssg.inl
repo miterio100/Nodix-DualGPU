@@ -96,6 +96,21 @@ static void FramesLine(const char *pixel_format, ...)
 #include "lf_fg_pace.inl"
 static HANDLE g_fg_waitable = nullptr;
 static HANDLE g_fg_borrowed = nullptr; // owned by SuperMotionSwapChain
+struct QpPipelineOptions {
+    bool history, collect, recycle, depth, fast;
+};
+static const QpPipelineOptions& QpPipeline() {
+    static const auto flags = [] {
+        if (!DualFrameRelay::enabled("NODIX_FG_QUEUE_PRESENT")) return QpPipelineOptions{};
+        return QpPipelineOptions{
+            DualFrameRelay::enabled("NODIX_QP_ASYNC_HISTORY"),
+            DualFrameRelay::enabled("NODIX_QP_SELECTIVE_COLLECT"),
+            DualFrameRelay::enabled("NODIX_QP_RECYCLE"),
+            DualFrameRelay::enabled("NODIX_QP_ADAPTIVE_DEPTH"),
+            DualFrameRelay::enabled("NODIX_QP_FAST_PACE")};
+    }();
+    return flags;
+}
 struct QpDisplayOptions {
     bool waitable, credit, expiry, recovery, diagnostics;
 };
@@ -194,6 +209,7 @@ struct FgSlot {
     int state = 0; // free, writing, ready, presenting; protected by mutex
     UINT64 sequence = 0;
     bool interpolate = false;
+    bool resetBoundary = false;
     double interval = 0.016;
     double source_time = 0;
     // The moment of the game this real frame stands for and the one before
@@ -281,6 +297,7 @@ static const FgPairOptions& FgPairPolicy()
 
 // Producer owns the controller. Loss counters are protected by g_fg.mutex.
 struct FgPendingControl {
+    unsigned leanFrames = 0;
     unsigned limit = 3, frames = 0, waits = 0, timeouts = 0, stale = 0, peak = 0;
     unsigned replaced = 0, late = 0, noReal = 0, noSlot = 0;
     unsigned stable = 0, cooldown = 0, drained = 0;
@@ -556,6 +573,7 @@ static unsigned FgDrawAhead(bool reading_back, unsigned between)
 // Only the in-process dual adapter path sets this around ShowPassThrough.
 // The presenter owns the decision readback once the pair is published.
 static thread_local bool dualFgInput = false;
+static thread_local bool dualFgReset = false;
 static void FgSwapCostBank(unsigned index);
 static void FgReleaseCostBanks();
 struct FgSpareBank
@@ -967,11 +985,19 @@ static void FgLimitPendingPairs()
     c.peak = std::max(c.peak, occupied);
     // Check completion before throttling. A long CPU wait alone is not
     // evidence that the neural queue is underfed.
-    if (hysteresis && lfCore.timeline && newestMark) {
+    bool gpuBusy = false;
+    if ((hysteresis || QpPipeline().depth) && lfCore.timeline && newestMark) {
         const UINT64 done = lfCore.timeline->GetCompletedValue();
-        if (done != UINT64_MAX && done >= newestMark) ++c.drained;
+        gpuBusy = done != UINT64_MAX && done < newestMark;
+        if (hysteresis && done != UINT64_MAX && done >= newestMark) ++c.drained;
     }
     if (oldest > 2.5 * c.period) ++c.stale;
+    if (enabled && QpPipeline().depth) {
+        c.leanFrames = NodixQueuePace::StableDepth(c.leanFrames, dt, c.period, gpuBusy,
+            c.late || c.replaced || c.noReal || c.noSlot || c.stale || c.realOnly);
+    }
+    // Soft admission only. Never remove a pair or change the presenter's FIFO.
+    const unsigned targetDepth = c.leanFrames >= 30 ? 1u : c.limit;
     if (FgLatency().depth && lfCore.timeline && newestMark && occupied < kFgPairSlots) {
         const UINT64 completed = lfCore.timeline->GetCompletedValue();
         UINT64 firstMark = UINT64_MAX;
@@ -995,7 +1021,7 @@ static void FgLimitPendingPairs()
         static unsigned measured = 0;
         if (++measured % 120 == 1)
             Trace("[QP] pending=%u occupied=%u ageMs=%.3f gateBudgetMs=%.3f",pending,occupied,age*1000.,seconds*1000.);
-    } else if (enabled && occupied >= c.limit)
+    } else if (enabled && occupied >= targetDepth)
     {
         ++c.waits;
         double seconds = std::clamp(c.period, 0.004, 0.022);
@@ -1020,7 +1046,7 @@ static void FgLimitPendingPairs()
                 if (g_fg.stop || g_fg.failed) return true;
                 unsigned busy = 0;
                 for (const auto& slot : g_fg.slots) if (slot.state != 0) ++busy;
-                return busy < c.limit;
+                return busy < targetDepth;
             })) ++c.timeouts;
         c.waitMs += (LatencyNow() - start) * 1000.0;
     }
@@ -1068,6 +1094,9 @@ static void FgLimitPendingPairs()
         next = std::min(kFgPairSlots - 2, c.limit + 1);
     c = {};
     c.limit = next;
+    c.leanFrames = sample.leanFrames;
+    if (QpPipeline().depth && PhasesOn())
+        Trace("[QP] depth=%u stable=%u gateMs=%.3f", targetDepth, sample.leanFrames, sample.waitMs);
     c.stable = stable;
     c.cooldown = cooldown;
     c.period = sample.period;
@@ -1312,9 +1341,13 @@ static void FgPresenter()
     // An extra startup wait consumes a permit without submitting a frame.
     // Bound waits so a hidden/stalled output cannot freeze capture or shutdown.
     const auto& displayOpts = QpDisplay();
+    const auto& pipelineOpts = QpPipeline();
+    Trace("[QP] history=%d selective=%d recycle=%d depth=%d fastPace=%d",
+          pipelineOpts.history, pipelineOpts.collect, pipelineOpts.recycle, pipelineOpts.depth, pipelineOpts.fast);
     Trace("[QP-display] waitable=%d credit=%d expiry=%d recovery=%d diagnostics=%d",
           displayOpts.waitable,displayOpts.credit,displayOpts.expiry,displayOpts.recovery,displayOpts.diagnostics);
     double lastOutput = 0.;
+    unsigned recoveryLeft = 0;
     bool creditChecked = false;
     auto waitForPresent = [&] {
         if (!g_fg_waitable || creditChecked) return;
@@ -1758,7 +1791,7 @@ static void FgPresenter()
         }
         if (FAILED(pr)) { Trace("[dlssg] the Present was refused (0x%08X)", (unsigned)pr); return false; }
         ShowRevealOnce();
-        if (displayOpts.recovery) lastOutput = LatencyNow();
+        if (displayOpts.recovery || pipelineOpts.fast) lastOutput = LatencyNow();
         ++shown;
         if (synthetic) ++generated;
         if (g_frames_file)
@@ -2015,8 +2048,18 @@ static void FgPresenter()
             Trace("[QP-fence] select pair=%llu held=%u queued=%d quick=%d asyncFG=%d realOnly=%d decision=%llu image=%llu",
                   chosen->sequence, unsigned(held_pairs.size()), int(queuedPair), int(quick),
                   int(chosen->asyncDecision), int(realOnly), chosen->decisionMark, chosen->mark);
-        const bool keep_beat = !chosen->interpolate && pace.delay > 0.0 && !dumped;
-        if (!chosen->interpolate && !keep_beat) pace.Forget();
+        const bool boundary = pipelineOpts.fast && chosen->resetBoundary && !dumped && pace.delay > 0.;
+        if (boundary) {
+            recoveryLeft = 6;
+            Trace("[QP] pace recovery pair=%llu delayMs=%.3f", chosen->sequence, pace.delay*1000.);
+        }
+        const bool recovering = recoveryLeft && queuedPair && chosen->interpolate;
+        if (recovering) --recoveryLeft;
+        const bool keep_beat = !boundary && !chosen->interpolate && pace.delay > 0.0 && !dumped;
+        if (!chosen->interpolate && !keep_beat && !boundary) {
+            pace.Forget();
+            recoveryLeft = 0;
+        }
         // On a synchronous fallback, submit the final real drawing in
         // DXGI queue order. The synthetic decision must still be checked.
         const bool asyncReal = stability.asyncShow && protectReal && !quick &&
@@ -2041,7 +2084,7 @@ static void FgPresenter()
         if (!chosen->interpolate || irregular || realOnly) qpMargin = {};
         const bool queuedTiming = queuedPair && scheduled;
         auto schedule = [&](double began, double drawn, double first_at, double observed) {
-            if (realOnly) return; // Do not train the synthetic lead with a real-only rescue.
+            if (realOnly || boundary || (recovering && pace.delay > 0.)) return; // Do not train the synthetic lead with a real-only rescue.
             const double done_told = chosen->done_at.load();
             const double done = queuedTiming ? NodixQueuePace::Ready(done_told, drawn, observed) :
                 (done_told > 0.0 ? std::min(done_told, drawn) : std::max(began, drawn - pace.lead[chosen->count ? 1 : 0]));
@@ -2262,6 +2305,11 @@ static void FgPresenter()
                         const double recovered = NodixQueuePace::Recover(nominal,lastOutput,now,step);
                         when = synthetic ? recovered : NodixQueuePace::RealDue(recovered,syntheticSent,step);
                     }
+                }
+                if (recovering && queuedTiming && chosen->source_time > 0.) {
+                    // Internal capture-to-real target. Shift both phases together.
+                    const double excess = chosen->moment + pace.delay - chosen->source_time - .087;
+                    when = NodixQueuePace::FastDue(when, lastOutput, LatencyNow(), step, excess);
                 }
                 const double ahead = when - LatencyNow();
                 if (ahead > 0.25)
@@ -3489,7 +3537,14 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
         dualSample.fgPending = fgBanks.previousMark() > done;
         dualSample.fgReuseWait = g_fg_pending.mark > done;
     }
-    if (!(asyncFg ? FgRetireBank() : FgCollect())) { g_fg.failed = true; CloseFgResources(); return false; }
+    // Reset still runs on the ordered NGX queue. No synthetic decision
+    // is consumed for this frame. Leave older per-slot decisions intact.
+    const bool resetBank = QpPipeline().collect && dualFgReset && requestAsync &&
+        !interpolate && restart && !rebuilt && FgPipelined() && NgxSelected() &&
+        !FgXessTensor() && !real->low && evaluated == 1 && g_fg_count == 1 &&
+        !smOpt.hud_ai.load() && fgBanks.count && !g_fg_pending.evaluated;
+    if (resetBank) Trace("[QP] reset retire FG bank mark=%llu", g_fg_pending.mark);
+    if (!((asyncFg || resetBank) ? FgRetireBank() : FgCollect())) { g_fg.failed = true; CloseFgResources(); return false; }
     auto p = g_fg.params;
     if (p) p->Reset();
     if (!CmdOpen()) { g_fg.failed = true; CloseFgResources(); return false; }
@@ -3976,6 +4031,7 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
         }
         slot->prev_moment = chained && g_fg_clock.before > 0.0 ? g_fg_clock.before : slot->moment - interval;
         slot->interpolate = interpolate;
+        slot->resetBoundary = lfShow.history_restart;
         slot->ad_on = by_beat && g_adaptive_next > 0.0;
         slot->adaptive = slot->ad_on ? plan.n : 0u;
         for (unsigned b = 0; b < plan.n; ++b) { slot->ad_when[b] = plan.when[b]; slot->ad_phase[b] = plan.phase[b]; slot->ad_what[b] = plan.what[b]; }
@@ -4008,8 +4064,8 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     g_fg_pending.mark = fg_fence;
     g_fg_pending.slot = slot;
     g_fg_pending.sequence = g_fg.sequence;
-    g_fg_pending.evaluated = asyncFg ? 0u : evaluated;
-    if (asyncFg) fgBanks.advance();
+    g_fg_pending.evaluated = (asyncFg || resetBank) ? 0u : evaluated;
+    if (asyncFg || resetBank) fgBanks.advance();
     // SM_DIAG=1: how long the pair waits for the optical flow, and then for
     // the card to run the generator.
     if (!FgPipelined() && FgCostDiag())

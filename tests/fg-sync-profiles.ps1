@@ -42,3 +42,15 @@ foreach ($case in @("Base","All","Credit,Recovery") + @($display.Keys)) {
     foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "$case mismatch $key"}}
     Write-Host "QueueDisplay $case OK"
 }
+
+$pipeline=@{History="ASYNC_HISTORY";Collect="SELECTIVE_COLLECT";Recycle="RECYCLE";Depth="ADAPTIVE_DEPTH";FastPace="FAST_PACE"}
+foreach($key in $display.Keys){$expected["NODIX_QP_$($display[$key])"]="0"}
+$expected["NODIX_NR_FULL_SCALE"]="1"
+foreach ($case in @("Base","All","History,FastPace") + @($pipeline.Keys)) {
+    $selection=$case.Split(',')
+    $flags=@{}
+    & "$PSScriptRoot/../Test-DualGPU.ps1" -Executable "$PSHOME/pwsh.exe" -QueuePipeline $selection -Preview | ForEach-Object { $flags[$_.Name]=$_.Value }
+    foreach($key in $pipeline.Keys){$expected["NODIX_QP_$($pipeline[$key])"]=[string][int]($case -eq "All" -or $selection -contains $key)}
+    foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "QueuePipeline $case mismatch $key"}}
+    Write-Host "QueuePipeline $case OK"
+}

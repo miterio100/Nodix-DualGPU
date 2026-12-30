@@ -47,7 +47,7 @@ struct TimingState
     double allocator_wait_sum, allocator_wait_peak;
     unsigned in_flight_peak;
     int stage_now = GS_NONE;
-    int slot_stage[GpuCore::kRing] = { GS_NONE, GS_NONE, GS_NONE, GS_NONE, GS_NONE, GS_NONE, GS_NONE, GS_NONE };
+    int slot_stage[GpuCore::kRing] = { GS_NONE, GS_NONE, GS_NONE, GS_NONE, GS_NONE, GS_NONE, GS_NONE, GS_NONE, GS_NONE, GS_NONE };
     bool joined_luma[GpuCore::kRing]{};
     UINT64 slot_mark[GpuCore::kRing];
     ID3D12QueryHeap *query_heap;
