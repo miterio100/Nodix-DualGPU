@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ResTrack_dx12.h"
+#include "../framegen/supermotion/PlaneTap.h"
 
 #include <Config.h>
 #include <State.h>
@@ -704,7 +705,10 @@ static HRESULT STDMETHODCALLTYPE hkLateReset(ID3D12GraphicsCommandList* cmd, ID3
 {
     const auto result = o_LateReset(cmd, allocator, pipeline);
     if (SUCCEEDED(result))
+    {
+        PlaneTap::reset(cmd);
         DlssNr::FinishedPictureResetCommandList(cmd);
+    }
     return result;
 }
 
@@ -715,6 +719,7 @@ static void STDMETHODCALLTYPE hkNrExecuteCommandLists(ID3D12CommandQueue* queue,
                                                       ID3D12CommandList* const* lists)
 {
     o_ExecuteCommandLists(queue, count, lists);
+    PlaneTap::submitted(queue,count,lists);
     DlssNr::FinishedPictureSubmitted(queue, count, lists);
 }
 

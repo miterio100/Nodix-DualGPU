@@ -1,6 +1,7 @@
 #include <pch.h>
 #include "SuperMotionSwapChain.h"
 #include "DualFrameRelay.h"
+#include "../../resource_tracking/ResTrack_dx12.h"
 #include "SuperMotionFG_Dx12.h"
 #include "SuperMotionGameSR.h" // NODIX r138k
 #include <Config.h>
@@ -3475,7 +3476,15 @@ static void SyncDlss5ForEngine(Config* cfg)
 
     Dlss5SetDll(found.c_str());
     smOpt.upscaler.store(7);
-    smOpt.dlss5_model.store(static_cast<int>(std::min<uint32_t>(cfg->DlssNrPreset.value_or_default(), 1u)));
+    static const int nrModelOverride=[]() -> int {
+        char v[4]{};
+        if (GetEnvironmentVariableA("NODIX_NR_MODEL",v,sizeof(v))!=1) return -1;
+        if (v[0]=='A' || v[0]=='a') return 0;
+        if (v[0]=='B' || v[0]=='b') return 1;
+        return -1;
+    }();
+    smOpt.dlss5_model.store(nrModelOverride>=0 ? nrModelOverride :
+        static_cast<int>(std::min<uint32_t>(cfg->DlssNrPreset.value_or_default(), 1u)));
     smOpt.dlss5_style.store(static_cast<int>(std::min<uint32_t>(cfg->DlssNrStyle.value_or_default(), 2u)));
     // Process-local A/B override. Leave the saved menu setting untouched.
     static const int nrPassOverride = []() -> int {
@@ -3741,6 +3750,8 @@ SuperMotionSwapChain::SuperMotionSwapChain(IDXGISwapChain1* real, ID3D12Device* 
             return;
         }
     }
+    if (_relay && _relay->attachPlanes(_gameQueue))
+        ResTrack_Dx12::HookLateNrQueue(_device);
     _real->QueryInterface(IID_PPV_ARGS(&_real3));
 
     if (_width == 0 || _height == 0)
@@ -3793,6 +3804,7 @@ SuperMotionSwapChain::SuperMotionSwapChain(IDXGISwapChain1* real, ID3D12Device* 
 
 SuperMotionSwapChain::~SuperMotionSwapChain()
 {
+    if (_relay) _relay->detachPlanes();
     DrainAllQueues();
     ShutdownSuperMotionEngine();
     delete _relay;
@@ -4312,6 +4324,11 @@ static bool TakeBridgeColor(ID3D12Device* device)
                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     lfCore.cmd->ResourceBarrier(1, &out);
     return true;
+}
+
+UINT64 SuperMotionSwapChain::TrackPlane(int slot,ID3D12GraphicsCommandList* cmd,ID3D12Resource* copy,bool depth)
+{
+    return _relay && _engineReady ? PlaneTap::record(_relay,slot,cmd,copy,depth) : 0;
 }
 
 void SuperMotionSwapChain::PlanRelayCapture(SuperMotionNativeFrameData& data, ID3D12CommandQueue* queue)

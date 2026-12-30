@@ -19,7 +19,7 @@ struct Wire4090 {
         Params lanes[3]{};
         UINT prefix=16, extra=0;
         bool enabled=false;
-        bool depthWritten=false;
+        bool depthWritten=false, guidesOnly=false;
         // Native color uses the placed footprint, with its original row padding.
         UINT colorBytes=0;
         bool directRead=false, splitRead=false, early=false;
@@ -109,7 +109,7 @@ void main(uint3 id:SV_DispatchThreadID) {
                 b.UAV.pResource=dst; cmd->ResourceBarrier(1,&b);
             }
             for (const auto& p:frame.lanes) {
-                if (frame.colorBytes && &p==&frame.lanes[0]) continue;
+                if ((frame.guidesOnly || frame.colorBytes) && &p==&frame.lanes[0]) continue;
                 // Depth already occupies its final byte range. The receiver
                 // must still decode all three lanes, including depth.
                 if (encode && frame.depthWritten && &p==&frame.lanes[2]) continue;

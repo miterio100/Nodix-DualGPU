@@ -7,6 +7,7 @@
 class SuperMotionFG_Dx12 : public virtual IFGFeature_Dx12
 {
   private:
+    UINT64 _planeTickets[BUFFER_COUNT]{};
     SuperMotionSwapChain* _proxy = nullptr;
     ID3D12CommandQueue* _computeQueue = nullptr;
     ID3D12CommandQueue* _presentQueue = nullptr;

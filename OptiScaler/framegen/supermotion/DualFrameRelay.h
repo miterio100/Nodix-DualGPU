@@ -6,6 +6,7 @@
 #include <d3dcompiler.h>
 #include "SuperMotionSwapChain.h"
 #include "Wire4090.h"
+#include "PlaneTap.h"
 #include "RelayTimeline.h"
 
 class DualFrameRelay
@@ -52,6 +53,9 @@ class DualFrameRelay
     struct Slot : Storage
     {
         Storage color;
+        Commands download, fetchColor, decode;
+        Ptr<Texture> guideIn,guideOut,colorIn;
+        UINT64 planeSize=0,colorSize=0;
         Commands snapshot, exportColor, importColor;
         bool timedParts=false;
         Wire4090::Slot wire;
@@ -309,7 +313,7 @@ void main(uint3 p:SV_DispatchThreadID) {
         codec.decoder.run(in,b,c,f,false);
         transition(in,c,write,src);
     }
-    bool broken = false;
+    std::atomic<bool> broken{false};
     bool hadDepth = false, hadVelocity = false;
     template<typename T> bool share(T* obj, Ptr<T>& other)
     {
@@ -453,7 +457,29 @@ void main(uint3 p : SV_DispatchThreadID) {
         nrMotion=s.motion.Get();
         return true;
     }
+#include "PlaneFlow.inl"
 public:
+    bool attachPlanes(ID3D12CommandQueue* q) {
+        producerQueue=q;
+        if (!planes || !advance || q->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+        std::lock_guard lock(PlaneTap::mutex);
+        if (PlaneTap::owner) return false;
+        PlaneTap::owner=this;
+        PlaneTap::submit=[](void* self,Texture* mv,Texture* z,UINT64 ticket) {
+            static_cast<DualFrameRelay*>(self)->ahead(mv,z,ticket);
+        };
+        PlaneTap::target.store(q);
+        return true;
+    }
+    void detachPlanes() {
+        std::lock_guard lock(PlaneTap::mutex);
+        if (PlaneTap::owner==this) {
+            PlaneTap::target.store(nullptr);
+            PlaneTap::clear();
+            PlaneTap::submit=nullptr;
+            PlaneTap::owner=nullptr;
+        }
+    }
     // Opt-in per process. Keep the tested path unchanged unless explicitly selected.
     static bool enabled(const char* name)
     {
@@ -522,7 +548,9 @@ public:
             (!GetEnvironmentVariableA("NODIX_REUSE_GUIDES",reuseFlag,sizeof(reuseFlag)) ||
              enabled("NODIX_REUSE_GUIDES"));
         if (reuseGuides) directZ=true;
+        if (!initPlanes()) return false;
         if ((directZ || batch) && !setupZ()) {
+            planes=false;
             LOG_WARN("[DualGPU] Depth pipeline unavailable, restoring legacy capture");
             reuseGuides=directZ=batch=false;
         }
@@ -534,6 +562,13 @@ public:
     }
     void plan(SuperMotionNativeFrameData& data) const
     {
+        if (planes) {
+            if (data.ownedGuides && compatible(data.velocity,data.depth)) {
+                data.planeFlow=true;
+                data.relayMotion=data.relayDepth=data.relayBatch=true;
+            }
+            return;
+        }
         if (!asyncCopy || !(directMV || directZ || batch)) return;
         if (reuseGuides && !data.ownedGuides) return;
         const auto v=data.velocity->GetDesc(), d=data.depth->GetDesc();
@@ -548,7 +583,7 @@ public:
         data.relayBatch=batch || reuseGuides;
         if (reuseGuides) data.relayMotion=true;
     }
-    bool drainCopy() { return drain(copier.Get(),lastError); }
+    bool drainCopy() { return drain(copier.Get(),lastError) && drain(receiver.Get(),lastError); }
     bool renderPending() const { return rendered && seq>1 && rendered->GetCompletedValue()<seq-1; }
     bool sendPending() const { return seq>1 && ready->GetCompletedValue()<seq-1; }
     bool splitActive() const { return rendered.Get()!=nullptr; }
@@ -562,6 +597,11 @@ public:
     bool transfer(ID3D12CommandQueue* producer, ID3D12CommandQueue* consumer, ID3D12CommandQueue* display,
                   Texture* color, Texture* bridge, Texture*& picture, SuperMotionNativeFrameData& data)
     {
+        std::unique_lock<std::recursive_mutex> captureLock(PlaneTap::mutex,std::defer_lock);
+        if (planes && advance) {
+            captureLock.lock();
+            if (PlaneTap::owner==this) PlaneTap::clear();
+        }
         if (broken) return false;
         broken=true;
         lastError=E_FAIL;
@@ -636,6 +676,9 @@ public:
             fp[i].Offset=total;
             total+=(bytes+511)&~UINT64(511);
         }
+        if (data.planeFlow && planes) {
+            if (!sendPlanes(s,data,consumer,fp[0],fp[1].Offset)) return false;
+        } else {
         // Both the producer and receiver are finished with this slot.
         if (s.wire.lastTail && seq%120==0) {
             D3D12_RANGE rr{0,4},none{};
@@ -820,6 +863,7 @@ public:
         s.receive.run(consumer);
         if (RELAY_FAILED(consumer->Signal(consumed.Get(),seq))) return false;
         s.mark=seq;
+        }
         picture=s.local[0].Get();
         auto current=[&](unsigned i)->Texture* { return input[i]?s.local[i].Get():nullptr; };
         data.velocity=current(1); data.depth=current(2); data.hudless=current(3); data.ui=current(4);

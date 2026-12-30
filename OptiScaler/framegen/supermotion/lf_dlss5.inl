@@ -2352,7 +2352,8 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         return false;
     }
 
-    if (timing) { dlss5::nrTimer.stamp(1); timedPasses = 1; }
+    UINT acceptedPasses = NVSDK_NGX_FAILED(status) ? 0u : 1u;
+    if (timing) { dlss5::nrTimer.stamp(1); timedPasses = acceptedPasses; }
     static unsigned dualNrChecks = 0;
     if (dualNrChecks % 300 == 0)
         Trace("[DualGPU] NR requested passes=%u active banks=%u pingpong=%d timing=%d",
@@ -2385,6 +2386,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
                 lfCore.cmd->ResourceBarrier(1, &back);
                 break;
             }
+            ++acceptedPasses;
             if (timing) { dlss5::nrTimer.stamp(2*i+3); ++timedPasses; }
             if (pingPong)
             {
@@ -2407,6 +2409,17 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         }
     }
 
+    if (profileNr)
+    {
+        static unsigned loggedFrames=0, partialFrames=0, submittedPasses=0;
+        partialFrames += acceptedPasses != passes;
+        submittedPasses += acceptedPasses;
+        if (++loggedFrames == 120) {
+            Trace("[DualGPU] NR model=%c requested=%u NGX accepted=%u partialFrames=%u /120",
+                  preset ? 'B' : 'A',passes,submittedPasses,partialFrames);
+            loggedFrames=partialFrames=submittedPasses=0;
+        }
+    }
     // Partial success can leave the last valid output in scratch.
     if (pingPong && !NVSDK_NGX_FAILED(status) && nr_result != finalTarget)
     {

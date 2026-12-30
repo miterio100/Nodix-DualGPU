@@ -331,3 +331,33 @@ Each transport option includes the native-row layout it needs. All combines them
 The original path remains for RGB compression, unsupported formats, missing guides or COPY disabled.
 Timing alone splits the original COPY command at the color boundary for measurement. It can add overhead.
 Check the active byte counts in the log. Matched windows measure concurrency, not time saved.
+
+## Guide transfer profiles
+
+Run the packaged Test-DualGPU.ps1 with -Executable pointing at your launcher,
+-GameArguments as needed, -PlanePath All -NrModel B -NrPasses 3 -Preview.
+Remove -Preview to launch one session. Use the same INI with WorkingScale=1.0
+and QueueTarget=0 across runs. NrModel A/B and NrPasses 1/2/3 override only
+this child process. Omitting NrModel follows the INI. PlanePath defaults to two
+passes and uses the hysteresis profile with triple NR, luma, FG and ping-pong.
+
+| PlanePath | Variable | Behavior |
+| --- | --- | --- |
+| Base | none | Previous transport |
+| Control | NODIX_PLANE_CONTROL | Separate compressed guide packet without any scheduling flags |
+| Aux | NODIX_EARLY_AUX_DMA | Stage a matched pair of owned snapshots on its DIRECT submission before Present |
+| Receiver | NODIX_RECEIVER_COPY_QUEUE | Use a COPY queue on the receiving adapter for the two downloads |
+| Release | NODIX_EARLY_SLOT_RELEASE | Reuse guide exports when downloaded, keeping local resources until consumed |
+| Fence | NODIX_SPLIT_PLANE_FENCE | Wait on the guide upload independently of color |
+| Decode | NODIX_EARLY_GUIDE_DECODE | Decode in a separate list ahead of color import |
+| All | five flags | Combine all stages |
+
+Individual profiles share Control's packet layout. Use Fence,Decode to allow
+decode before color arrives. A single list must contain both owned snapshots
+for pre-Present submission. Check plane frames and prePresentHits. A zero hit
+count means the upload stayed at Present. Unsupported guides use legacy capture.
+ColorPath experiments are mutually exclusive with PlanePath. For each run
+compare real frame sequences, presentation delay, drops and GPU ms/pass.
+For three passes expect 360 NGX evaluations accepted per 120 frames and
+three timing intervals per completed frame. Acceptance alone cannot verify
+image quality or presentation. Measure real FPS separately from generated FPS.

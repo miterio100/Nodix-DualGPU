@@ -9,6 +9,8 @@
 struct SuperMotionNativeFrameData
 {
     bool relayMotion = false, relayDepth = false, relayBatch = false;
+    UINT64 planeTicket=0;
+    bool planeFlow=false;
     bool ownedGuides = false; // Both snapshots were made at upscaler evaluation.
     ID3D12Resource* velocity = nullptr;
     D3D12_RESOURCE_STATES velocityState = D3D12_RESOURCE_STATE_COMMON;
@@ -120,6 +122,7 @@ class SuperMotionSwapChain final : public IDXGISwapChain4
 
     bool IsReady() const { return _buffers[0] != nullptr && _real3 != nullptr && (!_relay || _engineReady); }
     IDXGISwapChain1* Real() const { return _real; }
+    UINT64 TrackPlane(int slot,ID3D12GraphicsCommandList* cmd,ID3D12Resource* copy,bool depth);
     void PlanRelayCapture(SuperMotionNativeFrameData& data, ID3D12CommandQueue* queue);
     void SetNativeFrameData(const SuperMotionNativeFrameData& data);
 

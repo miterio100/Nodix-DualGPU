@@ -628,6 +628,7 @@ bool SuperMotionFG_Dx12::Present()
         {
             std::shared_lock<std::shared_mutex> lock(_resourceMutex[fIndex]);
 
+            nativeData.planeTicket = _planeTickets[fIndex];
             if (IsResourceReady(FG_ResourceType::Velocity, fIndex))
             {
                 auto& vel = _frameResources[fIndex][FG_ResourceType::Velocity];
@@ -910,6 +911,8 @@ bool SuperMotionFG_Dx12::SetResource(Dx12Resource* inputResource)
     if (IsActive() && inputResource->validity == FG_ResourceValidity::ValidNow)
         inputResource->validity = FG_ResourceValidity::ValidButMakeCopy;
 
+    const bool guide = inputResource->type == FG_ResourceType::Velocity || inputResource->type == FG_ResourceType::Depth;
+    if (guide) _planeTickets[fIndex]=0;
     auto fResource = &_frameResources[fIndex][inputResource->type];
     *fResource = *inputResource;
 
@@ -951,6 +954,9 @@ bool SuperMotionFG_Dx12::SetResource(Dx12Resource* inputResource)
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         fResource->copy = copyOutput;
         _resourceCopy[fIndex][inputResource->type] = copyOutput;
+        if (guide && _proxy)
+            _planeTickets[fIndex]=_proxy->TrackPlane(fIndex,inputResource->cmdList,copyOutput,
+                                                     inputResource->type==FG_ResourceType::Depth);
     }
 
     SetResourceReady(inputResource->type, fIndex);

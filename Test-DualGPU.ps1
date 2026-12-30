@@ -16,6 +16,10 @@ param(
     [string[]]$PairPolicy,
     [ValidateSet("Base","Native","CopyColor","SplitColor","Early","Timing","All")]
     [string[]]$ColorPath,
+    [ValidateSet("Base","Control","Aux","Receiver","Release","Fence","Decode","All")]
+    [string[]]$PlanePath,
+    [ValidateSet("A","B")][string]$NrModel,
+    [ValidateRange(1,3)][int]$NrPasses,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
@@ -26,6 +30,13 @@ if ($Profile.Count -gt 1 -and ($Profile -contains "Base" -or $Profile -contains 
 }
 if (($TripleNR -or $TripleFG) -and $Profile -notcontains "All" -and $Profile -notcontains "Copy") {
     throw "Use Copy or All for the triple buffering profiles."
+}
+if ($PlanePath) {
+    if ($ColorPath -or $PairPolicy) { throw "PlanePath selects its own baseline. Omit ColorPath and PairPolicy." }
+    if ($PlanePath.Count -gt 1 -and ($PlanePath -contains "Base" -or $PlanePath -contains "Control" -or $PlanePath -contains "All")) {
+        throw "Use Base, Control or All alone."
+    }
+    $PairPolicy = @("Hysteresis")
 }
 if ($ColorPath) {
     if ($PairPolicy) { throw "ColorPath uses Hysteresis. Omit PairPolicy." }
@@ -122,6 +133,19 @@ if ($ColorPath) {
         $start.EnvironmentVariables[$paths[$key]] = if ($active) { "1" } else { "0" }
     }
 }
+if ($PlanePath) {
+    foreach ($name in "NATIVE_COLOR","COLOR_COPY","SPLIT_COLOR","EARLY_COLOR","PROFILE_COPY") {
+        $start.EnvironmentVariables["NODIX_$name"]="0"
+    }
+    $start.EnvironmentVariables["NODIX_PLANE_CONTROL"] = if ($PlanePath -contains "Control") { "1" } else { "0" }
+    $planes = @{ Aux="NODIX_EARLY_AUX_DMA"; Receiver="NODIX_RECEIVER_COPY_QUEUE"
+        Release="NODIX_EARLY_SLOT_RELEASE"; Fence="NODIX_SPLIT_PLANE_FENCE"; Decode="NODIX_EARLY_GUIDE_DECODE" }
+    foreach ($key in $planes.Keys) {
+        $start.EnvironmentVariables[$planes[$key]]=if ($PlanePath -contains "All" -or $PlanePath -contains $key) { "1" } else { "0" }
+    }
+}
+if ($NrModel) { $start.EnvironmentVariables["NODIX_NR_MODEL"]=$NrModel.ToUpperInvariant() }
+if ($NrPasses) { $start.EnvironmentVariables["NODIX_NR_PASSES"]=[string]$NrPasses }
 if ($Preview) {
     $start.EnvironmentVariables.GetEnumerator() | Where-Object Key -Match '^(NODIX_|SM_|LF_PHASE$)' |
         Sort-Object Key | ForEach-Object { [pscustomobject]@{ Name=$_.Key; Value=$_.Value } }
