@@ -1,9 +1,18 @@
 #include "../OptiScaler/framegen/supermotion/QueuePresentPace.h"
+#include "../OptiScaler/framegen/supermotion/NrScalePlan.h"
 #include <cassert>
 #include <cmath>
 
 int main() {
     using namespace NodixQueuePace;
+    {
+        using namespace NrScalePlan;
+        assert(Same(Dimensions(3440,1440,100,false,90),{3440,1440}));
+        assert(Same(Dimensions(3440,1440,90,false,100),{3096,1296}));
+        assert(Same(Dimensions(3840,2160,90,true,100),{3456,2160}));
+        assert(Same(Dimensions(3840,2160,95,true,80),{3648,1728}));
+        assert(Axis(64,25)==64 && Axis(1082,90)%2==0);
+    }
     const auto close = [](double a,double b){return std::abs(a-b)<1e-9;};
     // Submission precedes actual FG completion. A delayed watcher is optional.
     assert(close(Ready(1.023,1.001,1.024),1.023));

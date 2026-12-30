@@ -54,3 +54,23 @@ foreach ($case in @("Base","All","History,FastPace") + @($pipeline.Keys)) {
     foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "QueuePipeline $case mismatch $key"}}
     Write-Host "QueuePipeline $case OK"
 }
+
+foreach($key in $pipeline.Keys){$expected["NODIX_QP_$($pipeline[$key])"]="0"}
+$opts=@{PerPass="PER_PASS";Axes="ASYMMETRIC";Async="SCALED_ASYNC";Depth="DEPTH_RESOLVE";Cache="PROFILE_CACHE"}
+foreach ($case in "Native","Balanced","PerPass","Axes","PerPass,Depth","PerPass,Cache","PerPass,Async","PerPass,Axes,Async,Depth,Cache") {
+    $params=@{NrScale=$case}
+    $selection=@()
+    if ($case -eq "Balanced") {$selection=@($opts.Keys)}
+    elseif ($case -ne "Native") {
+        $selection=$case.Split(",")
+        $params=@{NrScale="Custom";NrOptions=$selection;Pass2=95;Pass3=85;Pass2Y=90;Pass3Y=80}
+    }
+    $flags=@{}
+    & "$PSScriptRoot/../Test-DualGPU.ps1" -Executable "$PSHOME/pwsh.exe" @params -Preview | ForEach-Object { $flags[$_.Name]=$_.Value }
+    foreach($key in $opts.Keys){$expected["NODIX_NR_$($opts[$key])"]=[string][int]($selection -contains $key)}
+    foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "NR $case mismatch $key"}}
+    $sizes=($flags.NODIX_NR_PASS2,$flags.NODIX_NR_PASS3,$flags.NODIX_NR_PASS2_Y,$flags.NODIX_NR_PASS3_Y) -join ','
+    $want=if ($case -eq "Native") {"100,100,100,100"} elseif ($case -eq "Balanced") {"90,90,90,90"} else {"95,85,90,80"}
+    if ($sizes -ne $want) {throw "NR $case sizes $sizes"}
+    Write-Host "NR $case OK"
+}

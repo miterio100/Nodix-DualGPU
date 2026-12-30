@@ -33,10 +33,32 @@ param(
     [string[]]$QueueDisplay,
     [ValidateSet("Base","History","Collect","Recycle","Depth","FastPace","All")]
     [string[]]$QueuePipeline,
+    [ValidateSet("Native","Balanced","Custom")][string]$NrScale,
+    [ValidateSet("PerPass","Axes","Async","Depth","Cache")][string[]]$NrOptions,
+    [ValidateRange(25,100)][int]$Pass2=90,
+    [ValidateRange(25,100)][int]$Pass3=90,
+    [ValidateRange(25,100)][int]$Pass2Y=100,
+    [ValidateRange(25,100)][int]$Pass3Y=100,
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if ($NrOptions -and !$NrScale) { $NrScale="Custom" }
+if ($NrScale) {
+    if ($QueuePipeline -and ($QueuePipeline.Count -ne 1 -or $QueuePipeline[0] -ne "Base")) { throw "Use QueuePipeline Base for NR tests." }
+    $QueuePipeline=@("Base")
+    if ($NrScale -ne "Custom" -and ($NrOptions -or ($PSBoundParameters.Keys -match '^Pass[23]Y?$'))) {
+        throw "Use Custom to override the NR presets."
+    }
+    if ($NrScale -eq "Balanced") {
+        $NrOptions=@("PerPass","Axes","Async","Depth","Cache")
+        $Pass2Y=$Pass3Y=90
+    }
+    if ($NrScale -eq "Native") { $Pass2=$Pass3=100 }
+    if ($NrScale -eq "Custom" -and !($NrOptions -contains "PerPass" -or $NrOptions -contains "Axes")) {
+        throw "Scaled NR needs PerPass or Axes."
+    }
+}
 if ($QueuePipeline) {
     if ($QueueDisplay -and ($QueueDisplay.Count -ne 1 -or $QueueDisplay[0] -ne "Base")) { throw "QueuePipeline requires QueueDisplay Base." }
     if ($QueuePipeline.Count -gt 1 -and ($QueuePipeline -contains "Base" -or $QueuePipeline -contains "All")) { throw "Use Base or All alone." }
@@ -234,6 +256,17 @@ if ($QueueDisplay) {
 $pipeFlags=@{History="ASYNC_HISTORY";Collect="SELECTIVE_COLLECT";Recycle="RECYCLE";Depth="ADAPTIVE_DEPTH";FastPace="FAST_PACE"}
 foreach($key in $pipeFlags.Keys) {
     $start.EnvironmentVariables["NODIX_QP_$($pipeFlags[$key])"] = if ($QueuePipeline -contains "All" -or $QueuePipeline -contains $key) { "1" } else { "0" }
+}
+if ($NrScale) {
+    $nrFlags=@{PerPass="PER_PASS";Axes="ASYMMETRIC";Async="SCALED_ASYNC";Depth="DEPTH_RESOLVE";Cache="PROFILE_CACHE"}
+    foreach($key in $nrFlags.Keys) {
+        $start.EnvironmentVariables["NODIX_NR_$($nrFlags[$key])"]=[string][int]($NrOptions -contains $key)
+    }
+    $start.EnvironmentVariables["NODIX_NR_PASS2"]=[string]$Pass2
+    $start.EnvironmentVariables["NODIX_NR_PASS3"]=[string]$Pass3
+    $start.EnvironmentVariables["NODIX_NR_PASS2_Y"]=[string]$Pass2Y
+    $start.EnvironmentVariables["NODIX_NR_PASS3_Y"]=[string]$Pass3Y
+    $start.EnvironmentVariables["SM_DLSS5_FG_MAX_H"]="0"
 }
 if ($Preview) {
     $start.EnvironmentVariables.GetEnumerator() | Where-Object Key -Match '^(NODIX_|SM_|LF_PHASE$)' |

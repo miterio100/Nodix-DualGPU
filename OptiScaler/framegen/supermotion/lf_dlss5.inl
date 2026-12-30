@@ -32,6 +32,7 @@ struct Dlss5Native
 };
 static Dlss5Native g_dlss5_native {};
 
+#include "NrScalePlan.h"
 namespace dlss5
 {
 
@@ -876,20 +877,22 @@ static void CloseDenoiseTargets()
     memset(g.dn_bound, 0, sizeof(g.dn_bound));
 }
 
+static void ReleaseNrHandle(NVSDK_NGX_Handle *&h)
+{
+    if (!h) return;
+    __try {
+        if (g_dlss5_compat) g_dlss5_compat->Release(h);
+        else if (g.release) g.release(h);
+        else NVSDK_NGX_D3D12_ReleaseFeature(h);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    h = nullptr;
+}
+
 static void ReleaseFeatures()
 {
     NodixVit::Clear();
-    auto rel = [](NVSDK_NGX_Handle *&h) {
-        if (!h) return;
-        __try {
-            if (g_dlss5_compat) g_dlss5_compat->Release(h);
-            else if (g.release) g.release(h);
-            else NVSDK_NGX_D3D12_ReleaseFeature(h);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        h = nullptr;
-    };
-    for (auto &e : g.extras) rel(e);
-    rel(g.feature);
+    for (auto &e : g.extras) ReleaseNrHandle(e);
+    ReleaseNrHandle(g.feature);
     g.created_nw = g.created_nh = g.created_preset = g.created_passes = 0;
     g.need_warmup = false;
 }
@@ -911,6 +914,7 @@ static void CloseTextures()
 }
 
 #include "lf_edit_cache.inl"
+#include "lf_nr_scale.inl"
 static bool EnsureShaders()
 {
     if (g.shaders_ready) return true;
@@ -990,6 +994,13 @@ static bool EnsureShaders()
         return SUCCEEDED(lfCore.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void **>(out)));
     };
 
+    if (ScaleOptions().perPass || ScaleOptions().axes) {
+        auto* cs=build_shader(kScaleResolve,sizeof(kScaleResolve)-1,"nr_scale.hlsl");
+        if (!make_rs_pso(5,4,1,true,cs,&scaleRoot,&scalePso) ||
+            !make_heap(GpuCore::kRing*10,&scaleHeap))
+            Trace("[NR-scale] resolve unavailable, retaining native passes");
+        if (cs) cs->Release();
+    }
     if (EditCache::enabled()) {
         auto* cs = build_shader(kEditHlsl,sizeof(kEditHlsl)-1,"nodix_edit.hlsl");
         if (!make_rs_pso(7,6,4,true,cs,&editCache.root,&editCache.pso) ||
@@ -1079,6 +1090,7 @@ static bool EnsureRuntime()
         CmdDrain();
         g.last_fence = 0;
         spareNr.release();
+        ClearScaleProfiles();
         ReleaseFeatures();
         NodixVit::Close();
         if (g.params) { NVSDK_NGX_D3D12_DestroyParameters(g.params); g.params = nullptr; }
@@ -1224,6 +1236,8 @@ static bool CreateOneFeature(UINT nw, UINT nh, UINT preset, NVSDK_NGX_Handle **o
     }
     return true;
 }
+
+#include "lf_nr_profiles.inl"
 
 static bool EnsureMotionTargets(UINT nw, UINT nh)
 {
@@ -1995,11 +2009,15 @@ static void Dlss5Close()
     dlss5::g.last_fence = 0;
     dlss5::spareNr.release();
     dlss5::g.logged_co_nw = dlss5::g.logged_co_nh = 0;
+    dlss5::ClearScaleProfiles();
     dlss5::ReleaseFeatures();
     NodixVit::Close();
     dlss5::CloseTextures();
     auto rel = [](auto *&ptr) { if (ptr) { ptr->Release(); ptr = nullptr; } };
     dlss5::editCache.clear();
+    rel(dlss5::scaleHeap);
+    rel(dlss5::scaleRoot);
+    rel(dlss5::scalePso);
     rel(dlss5::editCache.heap);
     rel(dlss5::editCache.pso);
     rel(dlss5::editCache.root);
@@ -2205,7 +2223,11 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     static const bool profileNr = DualFrameRelay::enabled("NODIX_NR_PASS_TIMING") || DualFrameRelay::enabled("NODIX_NR_CADENCE");
     const bool multiReady = nr && !sr && !small_nr && passes >= 2 && passes <= 4 &&
         dlss5::g.scratch && dlss5::g.extras[passes-2];
-    const bool rotateNr = asyncNr && requestedBanks > 1 && nr && !sr && !small_nr && !wait_gpu &&
+    auto* scaled = multiReady && lfRelay.on && nativeMotion && !preset && passes==3 &&
+        g_dlss5_depth.tex && !g_dlss5_depth_refused && !dlss5::EditCache::enabled()
+        ? dlss5::SelectScaleProfile(nw,nh) : nullptr;
+    if (!scaled && dlss5::currentScaleProfile) dlss5::currentScaleProfile->reset=true;
+    const bool rotateNr = (!scaled || dlss5::ScaleOptions().overlap) && asyncNr && requestedBanks > 1 && nr && !sr && !small_nr && !wait_gpu &&
         nativeMotion && g_dlss5_depth.tex && !g_dlss5_depth_refused &&
         (passes == 1 || (multi && multiReady)) &&
         // Reset temporal history on the GPU as usual. Only established
@@ -2293,8 +2315,11 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     const bool pingPong = ping && multiReady;
     auto *const finalTarget = nr_result;
     auto *otherTarget = dlss5::g.scratch;
-    if (pingPong && (passes % 2 == 0)) std::swap(nr_result, otherTarget);
-    const bool resetExtras = reset || dlss5::g.need_warmup;
+    if (pingPong && ((passes % 2 == 0) || (scaled && scaled->fused))) std::swap(nr_result, otherTarget);
+    static bool previousScaled=false;
+    const bool routeChanged=previousScaled != (scaled!=nullptr);
+    previousScaled=scaled!=nullptr;
+    const bool resetExtras = reset || dlss5::g.need_warmup || routeChanged;
     dlss5::g.params->Reset();
     dlss5::g.params->Set("DLSSNR.Color", nr_color);
     dlss5::g.params->Set("DLSSNR.Output", nr_result);
@@ -2408,7 +2433,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     static bool vitReady=false;
     const bool vit = NodixVit::Mode() && nativeMotion && depth_tex && !sr &&
                      !small_nr && !preset && passes==3 && pingPong && !useEdit;
-    const bool vitReset = resetHistory || !vitReady || lastVitFrame+1!=g_inproc_real_count;
+    const bool vitReset = resetHistory || (scaled && scaled->reset) || !vitReady || lastVitFrame+1!=g_inproc_real_count;
     vitReady=false;
     auto evaluatePass = [&](const NVSDK_NGX_Handle* handle, NVSDK_NGX_Result* result) {
         if(vit) NodixVit::Begin(lfCore.cmd,handle,g_inproc_real_count,vitReset);
@@ -2432,7 +2457,69 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
               passes, rotateNr ? dlss5::spareNr.count + 1 : 1u, int(pingPong), int(timing));
     if ((dualNrChecks++ % 300) == 0)
         Trace("[DualGPU] DLSS-NR LUID=%08X result=%08X native motion=%d depth=%d", (unsigned)lfCore.device->GetAdapterLuid().LowPart, (unsigned)status, (int)nativeMotion, depth_tex != nullptr);
-    if (!NVSDK_NGX_FAILED(status) && passes > 1 && dlss5::g.scratch)
+    if (scaled && !NVSDK_NGX_FAILED(status)) {
+        const auto uav=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const auto srv=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        auto change=[&](ID3D12Resource* resource, bool read) {
+            const auto b=Barrier(resource,read ? uav : srv,read ? srv : uav);
+            lfCore.cmd->ResourceBarrier(1,&b);
+        };
+        // Equal dimensions allow one downsample and one residual resolve
+        // for the two refinements. Keep the first native result as anchor.
+        for (UINT i=0;i<2;++i) {
+            const auto size=scaled->sizes[i];
+            const bool chained=i && scaled->fused;
+            auto* input=chained ? scaled->outputs[0] : scaled->inputs[i];
+            auto* output=scaled->outputs[i];
+            if (!chained) {
+                change(nr_result,true);
+                dlss5::DispatchResize(nr_result,nw,nh,input,size.w,size.h,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,i);
+                change(input,true);
+            }
+            auto* params=dlss5::g.params;
+            params->Set("DLSSNR.Color",input);
+            params->Set("DLSSNR.Output",output);
+            params->Set("DLSSNR.ColorSubrectWidth",size.w);
+            params->Set("DLSSNR.ColorSubrectHeight",size.h);
+            params->Set("DLSSNR.OutputSubrectWidth",size.w);
+            params->Set("DLSSNR.OutputSubrectHeight",size.h);
+            // Guide textures remain native. Motion is in native pixels.
+            params->Set("DLSSNR.MVecScaleX",float(size.w)/float(nw));
+            params->Set("DLSSNR.MVecScaleY",float(size.h)/float(nh));
+            params->Set("DLSSNR.LocalToneStrength",0.f);
+            params->Set("DLSSNR.Reset",(resetHistory || scaled->reset) ? 1u : 0u);
+            NVSDK_NGX_Result extra=NVSDK_NGX_Result_Fail;
+            if (timing) dlss5::nrTimer.stamp(2*i+2);
+            if (!evaluatePass(scaled->handles[i],&extra)) {
+                scaled->failed=true;
+                DropCommands();
+                return false;
+            }
+            if (NVSDK_NGX_FAILED(extra)) {
+                Trace("[NR-scale] pass %u failed 0x%08X; native on next frame",i+2,unsigned(extra));
+                change(input,false);
+                if (chained) change(scaled->inputs[0],false);
+                change(nr_result,false);
+                scaled->failed=true;
+                break;
+            }
+            ++acceptedPasses;
+            if (timing) { dlss5::nrTimer.stamp(2*i+3); ++timedPasses; }
+            change(output,true);
+            if (!i && scaled->fused) continue;
+            auto* reference=chained ? scaled->inputs[0] : input;
+            dlss5::ScaleResolve(i,nr_result,reference,output,otherTarget,depth_tex,
+                g_dlss5_depth.w,g_dlss5_depth.h);
+            change(reference,false);
+            if (chained) change(input,false);
+            change(output,false);
+            change(nr_result,false);
+            std::swap(nr_result,otherTarget);
+        }
+        scaled->reset=acceptedPasses!=passes;
+    }
+    else if (!NVSDK_NGX_FAILED(status) && passes > 1 && dlss5::g.scratch)
     {
         for (UINT i = 0; i + 1 < passes && dlss5::g.extras[i]; ++i)
         {
@@ -2487,6 +2574,17 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         char stats[384]{};
         NodixVit::Report(stats,sizeof(stats));
         Trace("[ViT] eligible=%d accepted=%u %s",int(vit),acceptedPasses,stats);
+    }
+    if (profileNr && (dlss5::ScaleOptions().perPass || dlss5::ScaleOptions().axes)) {
+        static unsigned total=0, full=0, reduced=0, partial=0, banked=0;
+        if (acceptedPasses != passes) ++partial;
+        else if (scaled) ++reduced;
+        else ++full;
+        if (rotateNr) ++banked;
+        if (++total==120) {
+            Trace("[NR-scale] last120 scaled=%u native=%u partial=%u banked=%u",reduced,full,partial,banked);
+            total=full=reduced=partial=banked=0;
+        }
     }
     if (profileNr)
     {
@@ -2706,6 +2804,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     const UINT64 fence = CmdSubmit();
     if (!fence) { dlss5::editCache.valid=false; return false; }
     dlss5::g.last_fence = fence;
+    if (scaled) scaled->mark=fence;
     dlss5::nrTimer.submittedMark = fence;
     dlss5::nrTimer.pending = timedPasses;
     if (!wait_gpu) return true;

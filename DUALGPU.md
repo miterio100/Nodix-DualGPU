@@ -559,3 +559,37 @@ Look for [QP] reset, recycle, depth and recovery messages. A profile that
 never hits its eligibility conditions cannot establish a performance gain.
 Report real and interpolated counts separately, excluding startup and exit.
 The internal delay excludes screen scanout and input sampling.
+
+### NR resolution comparison (receiver only)
+
+Launch each profile in a new process with Test-DualGPU.ps1 and the same
+-Executable argument. Use -Preview to inspect the configuration without launching.
+
+* -NrScale Native uses 100/100/100, with the new path off.
+* -NrScale Balanced uses 100/90/90 with all five switches. X and Y are
+  both 90 for the refinements so the comparison keeps the aspect ratio.
+* -NrScale Custom -NrOptions PerPass,Async,Depth,Cache -Pass2 90 -Pass3 90
+  uses uniform scaling without separate axis overrides.
+* -NrScale Custom -NrOptions PerPass,Axes,Async -Pass2 95 -Pass3 90 -Pass2Y 100 -Pass3Y 100
+  preserves vertical resolution and exercises two different refinement sizes.
+
+The profiles select QueuePipeline Base (Split + TwoPairs, QueuePresent,
+Receiver COPY, FIFO, model A x3, ViT Reuse, no skipped edits). The first
+pass stays full size. Output resolution and FG working size are unchanged.
+
+| Option | NODIX_NR_ suffix | Effect |
+| --- | --- | --- |
+| PerPass | PER_PASS | Independent PASS2 and PASS3 percentages (25-100). |
+| Axes | ASYMMETRIC | Use PASS2_Y and PASS3_Y vertically. Without PerPass, PASS2 controls both horizontal scales. |
+| Async | SCALED_ASYNC | Retain asynchronous bank rotation for reduced passes and chain equal sizes before a single resolve. |
+| Depth | DEPTH_RESOLVE | Attenuate residuals near discontinuities on compatible R16/R32 float guides. |
+| Cache | PROFILE_CACHE | Retain two refinement profiles instead of one across resolution changes. Retire after the receiver fence. |
+
+Select PerPass or Axes to exercise the reduced path. Change one other flag at
+a time relative to that control. Cache hits require a return to an earlier
+resolution in the same process. Additional NGX handles and textures cost VRAM.
+The three native handles remain available for fallback. Check [NR-scale] for
+actual dimensions, fused mode, depth guard, and counts of accepted scaled,
+native and partial frames. Verify [ViT] and timing logs too. Per-pass stamps
+cover NGX evaluations only. Compare end-to-end latency and full GPU times
+including downsampling and resolve. Measure the same scene after warm-up.

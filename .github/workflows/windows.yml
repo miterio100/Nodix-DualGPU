@@ -55,6 +55,12 @@ jobs:
           $shader.Groups[1].Value | Set-Content $path -Encoding ascii
           & $fxc.FullName /T cs_5_0 /E CSMain /Fo "$path.cache" $path
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $source = Get-Content OptiScaler/framegen/supermotion/lf_nr_scale.inl -Raw
+          $shader = [regex]::Match($source, '(?s)R"NRSC\((.*?)\)NRSC"')
+          if (!$shader.Success) { throw "Missing NR residual shader" }
+          $shader.Groups[1].Value | Set-Content $path -Encoding ascii
+          & $fxc.FullName /T cs_5_0 /E CSMain /Fo "$path.resolve" $path
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check ViT selection, copy and reset rules
         shell: cmd
         run: |
