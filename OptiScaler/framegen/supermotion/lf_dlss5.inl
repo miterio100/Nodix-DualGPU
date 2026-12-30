@@ -2379,17 +2379,16 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         g_dlss5_depth.h <= zd.Height && ec.ensure(nw,nh);
     const bool continuous = useEdit && ec.updateSettings() && ec.valid && ec.last+1 == g_inproc_real_count &&
         ec.zw == g_dlss5_depth.w && ec.zh == g_dlss5_depth.h && ec.inverted == UINT(g_dlss5_depth.inverted);
-    const bool cached = continuous && ec.skipped+1 < ec.interval();
-    const bool compose = continuous && !cached && ec.skipped != 0;
-    const bool lostHistory = ec.skipped != 0 && !continuous;
-    if (lostHistory) {
+    const bool cached = continuous && !ec.skipped;
+    const bool compose = continuous && ec.skipped;
+    if (ec.skipped && !compose) {
         dlss5::g.params->Set("DLSSNR.Reset", 1u);
     }
-    const bool resetHistory = resetExtras || lostHistory;
+    const bool resetHistory = resetExtras || (ec.skipped && !compose);
     ec.valid = false;
     ec.zw=g_dlss5_depth.w; ec.zh=g_dlss5_depth.h; ec.inverted=UINT(g_dlss5_depth.inverted);
     if (cached) {
-        ec.dispatch(ec.skipped==0 ? 1u : 3u,nr_color,mv_tex,depth_tex,nullptr,finalTarget,false);
+        ec.dispatch(1,nr_color,mv_tex,depth_tex,nullptr,finalTarget,false);
     } else {
     if (compose) {
         ec.dispatch(2,nr_color,mv_tex,depth_tex,nullptr,nullptr,false);
@@ -2516,13 +2515,13 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         auto b=Barrier(depth_tex,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,depth_state);
         lfCore.cmd->ResourceBarrier(1,&b);
     }
-    ec.skipped=cached ? ec.skipped+1 : 0u;
+    ec.skipped=cached;
     ec.valid=ec.valid || cached;
     ec.last=g_inproc_real_count;
     if (ec.valid) {
         if (cached) ++ec.hits; else ++ec.refreshes;
         if ((ec.hits+ec.refreshes)%120==0)
-            Trace("[EditCache] model=A passes=3 interval=%u refresh=%u reuse=%u",ec.interval(),ec.refreshes,ec.hits);
+            Trace("[EditCache] model=A passes=3 interval=2 refresh=%u reuse=%u",ec.refreshes,ec.hits);
     }
     }
 

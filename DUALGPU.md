@@ -367,21 +367,17 @@ image quality or presentation. Measure real FPS separately from generated FPS.
 ### Receiver NR edit cache
 
 NODIX_NR_EDIT_CACHE=1 (default) or Test-DualGPU.ps1 -EditCache On enables
-interval two by default for model A, three passes with full-size native motion and
+interval two for model A, three passes with full-size native motion and
 readable depth at 100% resolution. Use -EditCache Off or NODIX_NR_EDIT_CACHE=0
 for the control. Restart between runs. The standalone game launcher sets
 the model and passes. Keep dlss5_scale=100 in the engine.
 
 Inspired by https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass
-revision 05f8611. Select -CacheInterval 2 or 3 in Test-DualGPU.ps1, or set
-NODIX_NR_CACHE_INTERVAL=2 or 3 before launching. Restart for each profile.
-In 120 uninterrupted eligible frames expect 60 refreshes and 60 reuses at
-interval 2, or 40 refreshes and 80 reuses at interval 3.
+revision 05f8611, this implementation is limited to one carried frame.
 The receiver records a log-ratio edit using an SDR gamma approximation.
-On the next one or two frames the current picture receives that edit with motion,
+On alternate frames the current picture receives that edit with motion,
 depth and brightness rejection. Rejected pixels retain current base colour.
-On refresh, only NR gets composed two- or three-frame motion. FG keeps single-frame motion.
-The second reuse reprojects the first reuse, so check for extra softness and trailing edges.
+On refresh, only NR gets two-frame motion. FG keeps single-frame motion.
 The new edit blends with the reprojected one where trusted. Five history
 textures use 36 bytes/pixel. A cut, reset, gap or missing guide breaks history.
 Look for [EditCache] refresh/reuse counts every 120 eligible frames.
