@@ -20,6 +20,8 @@ param(
     [string[]]$PlanePath,
     [ValidateSet("A","B")][string]$NrModel,
     [ValidateRange(1,3)][int]$NrPasses,
+    [ValidateSet("Legacy","Fifo","Async")][string]$Presenter="Async",
+    [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
@@ -92,7 +94,8 @@ if ($ReuseGuides) {
 }
 $fixed = @{ NODIX_ALLOCATOR_RING=8; NODIX_BATCH_LUMA=1; NODIX_ASYNC_LUMA=1
     NODIX_TRIPLE_NR=[int]$TripleNR.IsPresent; NODIX_TRIPLE_FG=[int]$TripleFG.IsPresent
-    NODIX_ASYNC_NR=1; NODIX_ASYNC_FG=1; SM_SERIAL=0; SM_PRESENT_CLEAR=0; LF_PHASE=1; SM_DIAG=1 }
+    NODIX_ASYNC_NR=1; NODIX_ASYNC_FG=1; SM_SERIAL=0; SM_PRESENT_CLEAR=0; LF_PHASE=1
+    SM_DIAG=[int]$GpuDiagnostics.IsPresent }
 $flags = @{ Split="NODIX_SPLIT_FENCES"; Luma="NODIX_TRIPLE_LUMA"; Copy="NODIX_COPY_QUEUE"
     P95="NODIX_PACE_P95"; Adaptive="NODIX_ADAPTIVE_PRESENT" }
 $producerFlags = @{ Motion="NODIX_DIRECT_MV"; Depth="NODIX_PACK_DEPTH"; Batch="NODIX_BATCH_CAPTURE"
@@ -149,6 +152,8 @@ if ($PlanePath) {
         $start.EnvironmentVariables[$planes[$key]]=if ($PlanePath -contains "All" -or $PlanePath -contains $key) { "1" } else { "0" }
     }
 }
+$start.EnvironmentVariables["NODIX_REAL_FIFO"] = if ($Presenter -eq "Legacy") { "0" } else { "1" }
+$start.EnvironmentVariables["NODIX_ASYNC_RESCUE"] = if ($Presenter -eq "Async") { "1" } else { "0" }
 if ($NrModel) { $start.EnvironmentVariables["NODIX_NR_MODEL"]=$NrModel.ToUpperInvariant() }
 if ($NrPasses) { $start.EnvironmentVariables["NODIX_NR_PASSES"]=[string]$NrPasses }
 if ($Preview) {

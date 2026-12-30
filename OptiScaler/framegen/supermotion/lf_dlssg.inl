@@ -192,6 +192,7 @@ static_assert(kFgPairSlots + 1 <= MAXIMUM_WAIT_OBJECTS);
 struct FgPairOptions {
     bool hysteresis, grace, requireReady, preserveReal, dynamicGate;
     unsigned minimum, maximum, cooldown, gracePercent;
+    bool realFifo, asyncRescue;
 };
 
 static const FgPairOptions& FgPairPolicy()
@@ -217,7 +218,9 @@ static const FgPairOptions& FgPairPolicy()
             DualFrameRelay::enabled("NODIX_DYNAMIC_GATE"),
             low, number("NODIX_PENDING_MAX", 3, low, kFgPairSlots - 2),
             number("NODIX_PENDING_COOLDOWN", 120, 0, 600),
-            number("NODIX_EXPIRY_GRACE_PERCENT", 25, 0, 50)
+            number("NODIX_EXPIRY_GRACE_PERCENT", 25, 0, 50),
+            number("NODIX_REAL_FIFO", 1, 0, 1) != 0,
+            number("NODIX_ASYNC_RESCUE", 1, 0, 1) != 0
         };
     }();
     return options;
@@ -954,6 +957,7 @@ static void FgPresenter()
     unsigned trace_code = 0;
     FgPace pace;
     const auto& pairPolicy = FgPairPolicy();
+    Trace("[DualGPU] realFIFO=%d asyncRescue=%d", int(pairPolicy.realFifo), int(pairPolicy.asyncRescue));
     Trace("[DualGPU] pair switches hysteresis=%d grace=%d nextReady=%d preserveReal=%d dynamicGate=%d min=%u max=%u cooldown=%u gracePct=%u",
           int(pairPolicy.hysteresis), int(pairPolicy.grace), int(pairPolicy.requireReady),
           int(pairPolicy.preserveReal), int(pairPolicy.dynamicGate), pairPolicy.minimum,
@@ -1170,7 +1174,8 @@ static void FgPresenter()
     auto take = [&]() {
         alloc_at = (alloc_at + 1) % 4;
         alloc = allocs[alloc_at].get();
-        if (alloc_mark[alloc_at] && fence->GetCompletedValue() < alloc_mark[alloc_at]) FgAwaitPatient(fence.get(), alloc_mark[alloc_at]);
+        if (alloc_mark[alloc_at] && fence->GetCompletedValue() < alloc_mark[alloc_at] &&
+            !FgAwaitPatient(fence.get(), alloc_mark[alloc_at])) return false;
         return SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc, nullptr));
     };
     auto send = [&](bool wait = true) {
@@ -1556,7 +1561,10 @@ static void FgPresenter()
             if (fence->GetCompletedValue() < held_pairs.front().second)
             {
                 if (!wait) return;
-                FgAwaitPatient(fence.get(), held_pairs.front().second);
+                if (!FgAwaitPatient(fence.get(), held_pairs.front().second)) {
+                    g_fg.failed = true;
+                    return;
+                }
             }
             std::lock_guard<std::mutex> lock(g_fg.mutex);
             FgSlot *done = held_pairs.front().first;
@@ -1579,10 +1587,12 @@ static void FgPresenter()
                 for (auto &s : g_fg.slots) if (s.state == 2) waiting = true;
             }
             if (!waiting) release(true);
+            if (g_fg.failed) break;
         }
         stood("letting a pair's pictures go (waiting for the card)", round_began);
         FgSlot *chosen = nullptr;
         bool realOnly = false;
+        bool protectReal = false;
         {
             std::unique_lock<std::mutex> lock(g_fg.mutex);
             // (Round 95: a pair shown by the beat whose real frame no beat fell on - `tail`: that frame is shown after
@@ -1614,6 +1624,10 @@ static void FgPresenter()
                 if (s.state == 2) { ++waiting; if (!chosen || s.sequence < chosen->sequence) chosen = &s; }
             while (waiting > 1 && pace.delay > 0.0 && chosen->interpolate)
             {
+                // A deadline belongs to the generated phase. A newer submission
+                // need not even have completed yet. Keep the oldest real in FIFO.
+                if (pairPolicy.realFifo && chosen->asyncDecision && chosen->count == 1 &&
+                    !chosen->ad_on && !chosen->taken) break;
                 const double overdue = LatencyNow() - (chosen->moment + pace.delay);
                 if (overdue <= 0.0) break;
                 // state 2 means submitted, not completed. Only apply these
@@ -1657,9 +1671,18 @@ static void FgPresenter()
             }
             // The interpolated phase has already missed its window. Draw
             // the real frame alone, also when no successor has arrived.
+            protectReal = pairPolicy.realFifo && chosen->asyncDecision && chosen->interpolate &&
+                          chosen->count == 1 && !chosen->taken && !chosen->ad_on;
             realOnly = pairPolicy.preserveReal && chosen->asyncDecision && chosen->interpolate &&
                        chosen->count == 1 && !chosen->taken && !chosen->ad_on && pace.delay > 0.0 &&
                        LatencyNow() >= chosen->moment + pace.delay;
+            // Keep one spare slot for the producer. Drain real frames without
+            // learning a longer pacing delay when a burst fills the queue.
+            // With no backlog, let schedule() relearn the delay. Otherwise a
+            // one-off timing change could leave us in real-only mode forever.
+            if (protectReal && (waiting >= kFgPairSlots - 1 ||
+                (waiting > 1 && pace.delay > 0.0 && LatencyNow() >= chosen->moment + pace.delay)))
+                realOnly = true;
             if(pressureTrace) Trace("[stage] selected pair=%llu mark=%llu waiting=%u ageMs=%.3f overdueMs=%.3f realOnly=%d",chosen->sequence,chosen->mark,unsigned(waiting),1000.*(LatencyNow()-chosen->ready_at),1000.*(LatencyNow()-chosen->moment-pace.delay),int(realOnly));
             chosen->state = 3;
         }
@@ -1692,6 +1715,7 @@ static void FgPresenter()
         static const bool dumping = [] { char v[4] = {}; return GetEnvironmentVariableA("LF_FG_DUMP", v, sizeof(v)) != 0 || GetLastError() == ERROR_INSUFFICIENT_BUFFER; }();
         const bool dumped = dumping && FgDumpWanted(chosen->sequence - 1);
         if (dumped) realOnly = false;
+        if (dumped) protectReal = false;
         if (realOnly) {
             std::lock_guard<std::mutex> lock(g_fg.mutex);
             ++g_fg.pendingControl.realOnly;
@@ -1703,6 +1727,10 @@ static void FgPresenter()
         pace.cover_all = chosen->ad_on && chosen->interpolate;
         pace.useP95 = dualP95 && chosen->count == 1 && !chosen->ad_on;
         quick = chosen->interpolate && step > 0.0 && step < 0.0035 && !dumped;
+        // Use the existing queue-ordered Present path only for recovered
+        // real frames. held_pairs owns their textures until the show fence.
+        if (protectReal && realOnly && pairPolicy.asyncRescue && !stamps && !dumping &&
+            held_pairs.size() < 2) quick = true;
         // Round 91 (tests\smooth: GitHub #83's "as if MFG switched off and on"): a pair with nothing in between - the
         // first after the game rested, after a cut, the generator starting fresh - forgot the delay and showed its
         // real frame at once; the next pair was shown at the delay again, so that frame stood the delay longer than
@@ -1826,7 +1854,7 @@ static void FgPresenter()
             // its drawing on the card by itself, as before.)
             if (!d.waited && !quick && fence->GetCompletedValue() < d.mark)
             {
-                FgAwaitPatient(fence.get(), d.mark);
+                if (!FgAwaitPatient(fence.get(), d.mark)) { g_fg.failed = true; return; }
                 drawn = LatencyNow();
             }
             // Round 91 (tests\smooth, PresentMon): a picture drawn ahead was copied onto the back buffer at its moment, and
@@ -1849,6 +1877,16 @@ static void FgPresenter()
             // no frames in between to show: the next picture is drawn over it.
             // (Only one at a time is drawn where that can come after the drawing: DLSS MFG, FgDrawAhead.)
             if (synthetic && (!FgDecisionAllows(*chosen) || (d.ahead == 0 && chosen->denied.load()))) { ++denied_frames; return; }
+            // A phase can expire during the GPU/NGX waits after prepare().
+            // The real frame follows in this plan and overwrites the back buffer.
+            if (protectReal && synthetic && pace.delay > 0.0 &&
+                LatencyNow() >= chosen->moment + pace.delay) {
+                if (pressureTrace) Trace("[stage] synthetic expired after draw pair=%llu", chosen->sequence);
+                ++pace.skipped;
+                ++late_frames;
+                scheduled = false;
+                return;
+            }
             // A frame's moment far ahead of now is no moment to wait for (round 11: a session's log showed the
             // presenter standing for two seconds while frames kept being taken - "very bad lag" - and nothing in
             // it that said where). It is shown now, and the delay learnt anew.

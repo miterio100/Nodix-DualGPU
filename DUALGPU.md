@@ -361,3 +361,43 @@ compare real frame sequences, presentation delay, drops and GPU ms/pass.
 For three passes expect 360 NGX evaluations accepted per 120 frames and
 three timing intervals per completed frame. Acceptance alone cannot verify
 image quality or presentation. Measure real FPS separately from generated FPS.
+
+## Real-frame recovery in the dual NGX 2x presenter
+
+Receiver COPY, A, three full-resolution passes. Keep the same engine scale in all comparisons.
+Use Test-DualGPU.ps1 with -TripleNR -TripleFG -Presenter Legacy, Fifo or Async
+(one value per launch). Leave -GpuDiagnostics off for performance runs. It forces
+a blocking timestamp readback on every presenter draw, including the control.
+The production defaults are NODIX_REAL_FIFO=1 and NODIX_ASYNC_RESCUE=1.
+Legacy disables both. Fifo enables the first only. Async enables both.
+
+The deadline applies to the synthetic image. Select the oldest real image, drain
+without interpolation when five or more pairs wait, and recheck the synthetic
+deadline after drawing and NGX validation. The async path uses show-queue ordering
+and holds the pair until its show fence retires. Two outstanding recoveries at
+most, then normal waits resume. Dump/readback paths retain their synchronization.
+A saturated producer can still run out of real surfaces or replace a queued pair.
+Compare source, real, generated, expired, replaced, noReal, noSlot, realOnly,
+sequence gaps, shown IDs and source-to-Present tails separately. Record 3 x 10 s
+per mode in alternating order. Do not infer scanout or input latency from Present.
+
+### Source review (not benchmark results)
+
+* janblade 05f8611, OptiScaler/shaders/dlssnr/DlssNr_Dx12.cpp, lines 6772–7300:
+  one encode, serial ping-pong, final resolve. Reuse and edit cache can bypass
+  evaluations. Keep the full three evaluations here. Compare time outside the
+  model before attempting to merge conversion passes.
+* Blinue/Magpie 455885e, AdaptivePresenter.cpp: waitable DXGI chain and a separate
+  GPU wait for selected cases. Keep the existing output throttle. A second wait
+  on the same object could consume another presentation opportunity.
+* yangfernando a4fd3ef, xproc_worker.cpp: pacing by output rate and multiplier,
+  FIFO occupancy separate from DMA completion. Do not apply a fixed producer cap
+  without measuring sustained output. This revision clamps NRPasses to two.
+* numsu 60f0e60, docs/portable-architecture.md: preserve per-viewport history
+  ordering. More slots cannot parallelize dependent passes of a single frame.
+* davidm71 29fee3c, fg_first.hpp and gamepresent.cpp: account for wake jitter and
+  bound producer lead. Measure wake error separately before adding a timing offset.
+* maohgad-web c886fe5, fg_pace.hpp and present_wait.hpp: absolute clock and
+  monotonic selection. Restrict skipping to synthetic phases on this path.
+* n-alex-1 dual/dual-gpu b5f5524, host/dual.rs: queue-side waits and retirement
+  before slot reuse. Use NODIX held_pairs for deferred show-fence retirement.
