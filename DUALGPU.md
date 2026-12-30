@@ -16,7 +16,7 @@ compatible NVIDIA runtime. The workflow does not redistribute these DLLs.
 Keep game DLSS enabled and request RR in-game where supported. Disable the
 game's own frame generation and separate NR integrations to avoid double work.
 The supplied profile selects DLSS SR and DLSSD for RR requests, SuperMotion
-Engine 4 (DLSS-G) at 2x and DLSS NR at full working resolution with one pass.
+Engine 4 (DLSS-G) at 2x and DLSS NR at full working resolution with two passes.
 RR can replace SR in a given evaluation. The profile does not force a game
 to submit RR inputs. Switch [DualGPU] Enabled=false and restart to return to
 the original single-device paths. The remaining quality settings still apply.
@@ -122,6 +122,38 @@ With LF_PHASE=1 check NR double buffered, prior pending and slot waits every
 120 frames. Compare prevNR, prevFG, allocator waits, capture-to-ready, real
 cadence and presentation latency. A shorter prevNR wait alone may just move
 the stall to FG or command allocator reuse.
+
+### Pair policy comparison
+
+Keep [SuperMotion] QueueTarget=0 and UltraSmooth=false in the active INI.
+Run one profile per launch. For example, use the following from the package
+directory with the existing game installation.
+
+```powershell
+.\Test-DualGPU.ps1 -Executable 'C:\Grand Theft Auto VI\game\darner.exe' -GameArguments 'run game_scarlett_master.exe' -PairPolicy Base
+```
+
+Replace Base with any name below or All. Multiple individual names can be
+combined with commas. The script sets all five switches explicitly for the
+child process. The DLL defaults each new switch to off. Base keeps the prior
+adaptive limiter enabled. All profiles use two NR passes, three NR and FG
+banks, triple luma, COPY, ping-pong, Depth16, Motion24 and direct color.
+
+| Profile | Variable | Behavior when set to 1 |
+|---|---|---|
+| Hysteresis | NODIX_PENDING_HYSTERESIS | Start at two pairs. Require four stable windows and evidence of a drained queue before growing. |
+| Grace | NODIX_EXPIRY_GRACE | Allow an extra 25% of the source period before expiration. |
+| NextReady | NODIX_REQUIRE_NEXT_READY | Check the immediate successor's GPU fence before dropping an expired pair. |
+| PreserveReal | NODIX_PRESERVE_REAL | Skip the synthetic phase for overdue real frames within the recovery window. |
+| DynamicGate | NODIX_DYNAMIC_GATE | Budget from the next flip or estimated half period, capped at 8 ms. |
+
+Hysteresis defaults to NODIX_PENDING_MIN=2, NODIX_PENDING_MAX=3 and
+NODIX_PENDING_COOLDOWN=120 eligible frames after pressure. Grace uses
+NODIX_EXPIRY_GRACE_PERCENT=25 (0–50). The presenter switches apply only
+to asynchronous fixed 2x NGX pairs. The gate switches need the adaptive
+limiter. LF_PHASE logs policy counters alongside each 30-frame report.
+Check the real sequence gaps, generated frames, gate waits and total
+relay-to-present time. A real-only presentation omits an interpolated frame.
 
 ### Full-resolution NR pass comparison
 

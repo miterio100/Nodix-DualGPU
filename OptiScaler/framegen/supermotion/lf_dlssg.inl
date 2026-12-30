@@ -188,10 +188,47 @@ struct FgSlot {
 static constexpr unsigned kFgPairSlots = 6;
 static_assert(kFgPairSlots + 1 <= MAXIMUM_WAIT_OBJECTS);
 
+// Restart-scoped A/B options. No changes to single-GPU or adaptive MFG pacing.
+struct FgPairOptions {
+    bool hysteresis, grace, requireReady, preserveReal, dynamicGate;
+    unsigned minimum, maximum, cooldown, gracePercent;
+};
+
+static const FgPairOptions& FgPairPolicy()
+{
+    static const FgPairOptions options = [] {
+        auto number = [](const char* name, unsigned fallback, unsigned lo, unsigned hi) {
+            char text[8]{};
+            const DWORD n = GetEnvironmentVariableA(name, text, sizeof(text));
+            if (!n || n >= sizeof(text)) return fallback;
+            unsigned result = 0;
+            for (DWORD i = 0; i < n; ++i) {
+                if (text[i] < '0' || text[i] > '9') return fallback;
+                result = result * 10 + unsigned(text[i] - '0');
+            }
+            return std::clamp(result, lo, hi);
+        };
+        const unsigned low = number("NODIX_PENDING_MIN", 2, 2, 3);
+        return FgPairOptions{
+            DualFrameRelay::enabled("NODIX_PENDING_HYSTERESIS"),
+            DualFrameRelay::enabled("NODIX_EXPIRY_GRACE"),
+            DualFrameRelay::enabled("NODIX_REQUIRE_NEXT_READY"),
+            DualFrameRelay::enabled("NODIX_PRESERVE_REAL"),
+            DualFrameRelay::enabled("NODIX_DYNAMIC_GATE"),
+            low, number("NODIX_PENDING_MAX", 3, low, kFgPairSlots - 2),
+            number("NODIX_PENDING_COOLDOWN", 120, 0, 600),
+            number("NODIX_EXPIRY_GRACE_PERCENT", 25, 0, 50)
+        };
+    }();
+    return options;
+}
+
 // Producer owns the controller. Loss counters are protected by g_fg.mutex.
 struct FgPendingControl {
     unsigned limit = 3, frames = 0, waits = 0, timeouts = 0, stale = 0, peak = 0;
     unsigned replaced = 0, late = 0, noReal = 0, noSlot = 0;
+    unsigned stable = 0, cooldown = 0, drained = 0;
+    unsigned graceKept = 0, notReady = 0, realOnly = 0;
     double last = 0, period = 1.0 / 60.0, waitMs = 0;
 };
 
@@ -774,24 +811,47 @@ static void FgLimitPendingPairs()
     std::unique_lock<std::mutex> lock(g_fg.mutex);
     auto& c = g_fg.pendingControl;
     if (c.last && now - c.last > 0.25) c = {};
+    const auto& policy = FgPairPolicy();
+    const bool hysteresis = enabled && policy.hysteresis;
+    if (hysteresis && !c.last) c.limit = policy.minimum;
+    if (c.cooldown) --c.cooldown;
     const double dt = now - c.last;
     c.last = now;
     if (dt >= 0.004 && dt <= 0.060)
         c.period += 0.1 * (dt - c.period);
     unsigned occupied = 0;
+    UINT64 newestMark = 0;
     double oldest = 0;
     for (const auto& slot : g_fg.slots)
     {
         if (slot.state != 0) ++occupied;
+        if (slot.state == 2 || slot.state == 3) newestMark = std::max(newestMark, slot.mark);
         if (slot.state == 2) oldest = std::max(oldest, now - slot.ready_at);
     }
     c.peak = std::max(c.peak, occupied);
+    // Check completion before throttling. A long CPU wait alone is not
+    // evidence that the neural queue is underfed.
+    if (hysteresis && lfCore.timeline && newestMark) {
+        const UINT64 done = lfCore.timeline->GetCompletedValue();
+        if (done != UINT64_MAX && done >= newestMark) ++c.drained;
+    }
     if (oldest > 2.5 * c.period) ++c.stale;
     if (enabled && occupied >= c.limit)
     {
         ++c.waits;
-        const auto budget = std::chrono::microseconds(
-            static_cast<long long>(std::clamp(c.period * 1e6, 4000.0, 22000.0)));
+        double seconds = std::clamp(c.period, 0.004, 0.022);
+        if (policy.dynamicGate) {
+            const double due = g_fg_present_due.load();
+            const double lastFlip = g_fg_present_went.load();
+            const double beat = c.period * 0.5;
+            const double remaining = due > now && due <= now + c.period ? due - now :
+                (lastFlip > 0 && lastFlip <= now && now - lastFlip < beat ?
+                    lastFlip + beat - now : beat);
+            // Allow the presenter to retire the real frame after its flip.
+            seconds = std::clamp(remaining + 0.0005, 0.0005, 0.008);
+            if (occupied >= kFgPairSlots - 2) seconds = 0.008;
+        }
+        const auto budget = std::chrono::microseconds(static_cast<long long>(seconds * 1e6));
         const double start = LatencyNow();
         if (!g_fg.roomAvailable.wait_for(lock, budget, [&] {
                 if (g_fg.stop || g_fg.failed) return true;
@@ -807,12 +867,26 @@ static void FgLimitPendingPairs()
     const auto sample = c;
     const unsigned lost = c.late + c.replaced + c.noReal + c.noSlot;
     unsigned next = c.limit;
-    if (enabled && (c.stale >= 6 || lost >= 2))
+    unsigned stable = 0, cooldown = c.cooldown;
+    if (hysteresis) {
+        if (lost >= 2 || c.stale >= 6 || c.noReal || c.noSlot) {
+            next = std::max(policy.minimum, c.limit - 1);
+            cooldown = policy.cooldown;
+        } else if (!lost && !c.stale && !c.timeouts && !cooldown) {
+            stable = std::min(4u, c.stable + 1);
+            if (stable == 4 && c.drained >= 3 && c.waits >= 15 && c.limit < policy.maximum) {
+                next = c.limit + 1;
+                stable = 0;
+            }
+        }
+    } else if (enabled && (c.stale >= 6 || lost >= 2))
         next = std::max(2u, c.limit - 1);
     else if (enabled && !lost && !c.stale && c.waits >= 15 && c.waitMs > 3.0 * c.period * 1000.0)
         next = std::min(kFgPairSlots - 2, c.limit + 1);
     c = {};
     c.limit = next;
+    c.stable = stable;
+    c.cooldown = cooldown;
     c.period = sample.period;
     c.last = now;
     lock.unlock();
@@ -821,6 +895,9 @@ static void FgLimitPendingPairs()
               sample.frames, int(enabled), sample.limit, next, sample.peak, sample.stale,
               sample.waits, sample.timeouts, sample.waitMs/sample.frames, sample.replaced,
               sample.late, sample.noReal, sample.noSlot);
+    if (PhasesOn())
+        Trace("[DualGPU] pair policy stable=%u cooldown=%u drained=%u graceKept=%u nextNotReady=%u realOnly=%u",
+              stable, cooldown, sample.drained, sample.graceKept, sample.notReady, sample.realOnly);
 }
 
 // The presenter owns its command list, allocator and fence.
@@ -872,6 +949,11 @@ static void FgPresenter()
     UINT64 trace_sequence = 0;
     unsigned trace_code = 0;
     FgPace pace;
+    const auto& pairPolicy = FgPairPolicy();
+    Trace("[DualGPU] pair switches hysteresis=%d grace=%d nextReady=%d preserveReal=%d dynamicGate=%d min=%u max=%u cooldown=%u gracePct=%u",
+          int(pairPolicy.hysteresis), int(pairPolicy.grace), int(pairPolicy.requireReady),
+          int(pairPolicy.preserveReal), int(pairPolicy.dynamicGate), pairPolicy.minimum,
+          pairPolicy.maximum, pairPolicy.cooldown, pairPolicy.gracePercent);
     const bool dualP95 = DualFrameRelay::enabled("NODIX_PACE_P95") &&
                          Config::Instance()->DualGpu5080.value_or_default();
     if (dualP95) Trace("[DualGPU] P95 pacing requested for fixed 2x, queue target 1");
@@ -1480,6 +1562,7 @@ static void FgPresenter()
         }
         stood("letting a pair's pictures go (waiting for the card)", round_began);
         FgSlot *chosen = nullptr;
+        bool realOnly = false;
         {
             std::unique_lock<std::mutex> lock(g_fg.mutex);
             // (Round 95: a pair shown by the beat whose real frame no beat fell on - `tail`: that frame is shown after
@@ -1509,9 +1592,37 @@ static void FgPresenter()
             unsigned waiting = 0;
             for (auto &s : g_fg.slots)
                 if (s.state == 2) { ++waiting; if (!chosen || s.sequence < chosen->sequence) chosen = &s; }
-            while (waiting > 1 && pace.delay > 0.0 && chosen->interpolate &&
-                   LatencyNow() > chosen->moment + pace.delay)
+            while (waiting > 1 && pace.delay > 0.0 && chosen->interpolate)
             {
+                const double overdue = LatencyNow() - (chosen->moment + pace.delay);
+                if (overdue <= 0.0) break;
+                // state 2 means submitted, not completed. Only apply these
+                // switches to fixed 2x dual NGX pairs on the shared timeline.
+                if (chosen->asyncDecision && chosen->count == 1 && !chosen->ad_on && !chosen->taken)
+                {
+                    const double period = std::clamp(chosen->moment - chosen->prev_moment, 0.004, 0.040);
+                    const double graceSeconds = pairPolicy.grace ? period * (pairPolicy.gracePercent * 0.01) : 0.0;
+                    const bool inGrace = overdue <= graceSeconds;
+                    bool blocked = false;
+                    if (pairPolicy.requireReady)
+                    {
+                        const FgSlot* successor = nullptr;
+                        for (const auto& candidate : g_fg.slots)
+                            if (candidate.state == 2 && candidate.sequence > chosen->sequence &&
+                                (!successor || candidate.sequence < successor->sequence))
+                                successor = &candidate;
+                        const UINT64 done = lfCore.timeline ? lfCore.timeline->GetCompletedValue() : UINT64_MAX;
+                        blocked = !successor || !successor->mark || successor->taken ||
+                                  done == UINT64_MAX || done < successor->mark;
+                    }
+                    const bool rescue = pairPolicy.preserveReal && overdue <= graceSeconds + period * 0.5;
+                    if (inGrace || blocked || rescue)
+                    {
+                        if (inGrace) ++g_fg.pendingControl.graceKept;
+                        if (blocked) ++g_fg.pendingControl.notReady;
+                        break;
+                    }
+                }
                 chosen->state = 0;
                 chosen->real.reset(); chosen->before.reset();
                 ++pace.dropped;
@@ -1523,6 +1634,11 @@ static void FgPresenter()
                 for (auto &s : g_fg.slots)
                     if (s.state == 2 && (!chosen || s.sequence < chosen->sequence)) chosen = &s;
             }
+            // The interpolated phase has already missed its window. Draw
+            // the real frame alone, also when no successor has arrived.
+            realOnly = pairPolicy.preserveReal && chosen->asyncDecision && chosen->interpolate &&
+                       chosen->count == 1 && !chosen->taken && !chosen->ad_on && pace.delay > 0.0 &&
+                       LatencyNow() >= chosen->moment + pace.delay;
             chosen->state = 3;
         }
         if (g_fg_starved.exchange(false) && pace.delay > 0.0)
@@ -1553,10 +1669,15 @@ static void FgPresenter()
         // writing them out is what makes it late.
         static const bool dumping = [] { char v[4] = {}; return GetEnvironmentVariableA("LF_FG_DUMP", v, sizeof(v)) != 0 || GetLastError() == ERROR_INSUFFICIENT_BUFFER; }();
         const bool dumped = dumping && FgDumpWanted(chosen->sequence - 1);
+        if (dumped) realOnly = false;
+        if (realOnly) {
+            std::lock_guard<std::mutex> lock(g_fg.mutex);
+            ++g_fg.pendingControl.realOnly;
+        }
         const bool irregular = !dumped && chosen->interpolate && span > 0.0 && pace.Irregular(span);
         // Does the screen have a refresh for each of the pair's frames?
         const bool fits = span <= 0.0 || (chosen->count + 1) <= 1.02 * span * OutputRefresh();
-        bool scheduled = chosen->interpolate && span > 0.0 && !irregular;
+        bool scheduled = chosen->interpolate && span > 0.0 && !irregular && !realOnly;
         pace.cover_all = chosen->ad_on && chosen->interpolate;
         pace.useP95 = dualP95 && chosen->count == 1 && !chosen->ad_on;
         quick = chosen->interpolate && step > 0.0 && step < 0.0035 && !dumped;
@@ -1583,6 +1704,7 @@ static void FgPresenter()
         // the pair, round 56: counted as one step in, the delay came out short by the rest and a pair in eight was
         // late, its frames two at once and then a hole of 22 ms; a fixed count's first is one step in, as before.)
         auto schedule = [&](double began, double drawn, double first_at) {
+            if (realOnly) return; // Do not train the synthetic lead with a real-only rescue.
             const double done_told = chosen->done_at.load();
             const double done = done_told > 0.0 ? std::min(done_told, drawn) : std::max(began, drawn - pace.lead[chosen->count ? 1 : 0]);
             pace.Took(drawn - std::max(began, done), chosen->count != 0);
@@ -1793,6 +1915,7 @@ static void FgPresenter()
         std::vector<Planned> plan;
         plan.reserve(8);
         if (irregular) { pace.skipped += chosen->count; odd_frames += chosen->count; }
+        else if (realOnly) { ++pace.skipped; ++late_frames; }
         // Adaptive MFG: each beat at its own moment - a frame in between made for it, or a real frame near it.
         if (chosen->ad_on && chosen->interpolate && !irregular)
         {
@@ -1811,7 +1934,7 @@ static void FgPresenter()
                                  chosen->ad_phase[b], dumped ? 0.0 : when + 0.75 * beat, -1.0 });
             }
         }
-        else if (chosen->interpolate && !irregular)
+        else if (chosen->interpolate && !irregular && !realOnly)
         {
             for (unsigned index = 0; index < chosen->count; ++index)
             {

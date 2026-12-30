@@ -11,7 +11,10 @@ param(
     [switch]$TripleFG,
     [string]$GameArguments = "",
     [ValidateSet("On","Off")]
-    [string]$ReuseGuides
+    [string]$ReuseGuides,
+    [ValidateSet("Base","Hysteresis","Grace","NextReady","PreserveReal","DynamicGate","All")]
+    [string[]]$PairPolicy,
+    [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
 $file = Get-Item -LiteralPath $Executable
@@ -21,6 +24,17 @@ if ($Profile.Count -gt 1 -and ($Profile -contains "Base" -or $Profile -contains 
 }
 if (($TripleNR -or $TripleFG) -and $Profile -notcontains "All" -and $Profile -notcontains "Copy") {
     throw "Use Copy or All for the triple buffering profiles."
+}
+if ($PairPolicy) {
+    if ($Producer -or $Transport -or $ReuseGuides -or $PSBoundParameters.ContainsKey('Profile')) {
+        throw "PairPolicy selects the entire test profile. Omit Profile, Producer, Transport and ReuseGuides."
+    }
+    if ($PairPolicy.Count -gt 1 -and ($PairPolicy -contains "Base" -or $PairPolicy -contains "All")) {
+        throw "Use Base or All alone."
+    }
+    $Profile = @("Copy","Luma","P95")
+    $TripleNR = $true
+    $TripleFG = $true
 }
 if ($ReuseGuides) {
     if ($Transport) { throw "ReuseGuides selects Depth16 automatically. Omit Transport." }
@@ -74,5 +88,26 @@ foreach ($key in $flags.Keys) {
     $start.EnvironmentVariables[$flags[$key]] = if ($active) { "1" } else { "0" }
     Write-Host "$($flags[$key])=$($start.EnvironmentVariables[$flags[$key]])"
 }
+if ($PairPolicy) {
+    $options = @{ Hysteresis="NODIX_PENDING_HYSTERESIS"; Grace="NODIX_EXPIRY_GRACE"
+        NextReady="NODIX_REQUIRE_NEXT_READY"; PreserveReal="NODIX_PRESERVE_REAL"
+        DynamicGate="NODIX_DYNAMIC_GATE" }
+    foreach ($key in $options.Keys) {
+        $active = $PairPolicy -contains "All" -or $PairPolicy -contains $key
+        $start.EnvironmentVariables[$options[$key]] = if ($active) { "1" } else { "0" }
+        Write-Host "$($options[$key])=$($start.EnvironmentVariables[$options[$key]])"
+    }
+    $common = @{ NODIX_NR_PASSES=2; NODIX_NR_BANKS=3; NODIX_ASYNC_MULTIPASS=1
+        NODIX_NR_PINGPONG=1; NODIX_NR_PASS_TIMING=1; NODIX_ADAPTIVE_PENDING=1
+        NODIX_WIRE_Z16=1; NODIX_WIRE_MV24=1; NODIX_DIRECT_COLOR=1; NODIX_REUSE_GUIDES=0
+        NODIX_PENDING_MIN=2; NODIX_PENDING_MAX=3; NODIX_PENDING_COOLDOWN=120
+        NODIX_EXPIRY_GRACE_PERCENT=25 }
+    foreach ($key in $common.Keys) { $start.EnvironmentVariables[$key] = [string]$common[$key] }
+}
 Write-Host "Triple NR=$($TripleNR.IsPresent) FG=$($TripleFG.IsPresent)"
+if ($Preview) {
+    $start.EnvironmentVariables.GetEnumerator() | Where-Object Key -Match '^(NODIX_|SM_|LF_PHASE$)' |
+        Sort-Object Key | ForEach-Object { [pscustomobject]@{ Name=$_.Key; Value=$_.Value } }
+    return
+}
 [System.Diagnostics.Process]::Start($start)
