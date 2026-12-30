@@ -595,7 +595,7 @@ struct State
     // Compute pipelines + heaps (GpuCore::kRing sets to avoid overwrite while frames are in flight)
     ID3D12RootSignature *resize_rs = nullptr;
     ID3D12PipelineState *resize_pso = nullptr;
-    ID3D12DescriptorHeap *resize_heap = nullptr; // kRing * 2 * 2 (NODIX r138l: the picture, the depth)
+    ID3D12DescriptorHeap *resize_heap = nullptr; // kRing * 3 * 2 (NODIX r138l: the picture, the depth)
 
     ID3D12RootSignature *detail_rs = nullptr;
     ID3D12PipelineState *detail_pso = nullptr;
@@ -997,7 +997,7 @@ static bool EnsureShaders()
     if (ScaleOptions().perPass || ScaleOptions().axes) {
         auto* cs=build_shader(kScaleResolve,sizeof(kScaleResolve)-1,"nr_scale.hlsl");
         if (!make_rs_pso(5,4,1,true,cs,&scaleRoot,&scalePso) ||
-            !make_heap(GpuCore::kRing*10,&scaleHeap))
+            !make_heap(GpuCore::kRing*15,&scaleHeap))
             Trace("[NR-scale] resolve unavailable, retaining native passes");
         if (cs) cs->Release();
     }
@@ -1018,7 +1018,7 @@ static bool EnsureShaders()
     ID3DBlob *c_settle  = build_shader(kSettleHlsl, sizeof(kSettleHlsl) - 1, "dlss5_settle.hlsl", "SettleMain");
 
     bool ok = c_resize && c_detail && c_hblur && c_hfix && c_finish && c_denoise && c_sluma && c_settle;
-    if (ok) ok = make_rs_pso(4, 1, 1, true, c_resize, &g.resize_rs, &g.resize_pso) && make_heap(GpuCore::kRing * 2 * 2, &g.resize_heap);
+    if (ok) ok = make_rs_pso(4, 1, 1, true, c_resize, &g.resize_rs, &g.resize_pso) && make_heap(GpuCore::kRing * 3 * 2, &g.resize_heap);
     if (ok) ok = make_rs_pso(6, 4, 1, true, c_detail, &g.detail_rs, &g.detail_pso) && make_heap(GpuCore::kRing * 5, &g.detail_heap);
     if (ok)
     {
@@ -1651,7 +1651,7 @@ static void DispatchResize(ID3D12Resource *from, UINT src_w, UINT src_h, ID3D12R
                            DXGI_FORMAT src_format = DXGI_FORMAT_R8G8B8A8_UNORM,
                            DXGI_FORMAT dst_format = DXGI_FORMAT_R8G8B8A8_UNORM, UINT pair = 0)
 {
-    const UINT slot = static_cast<UINT>(lfCore.ring_slot) * 2 + pair;
+    const UINT slot = static_cast<UINT>(lfCore.ring_slot) * 3 + pair;
     const UINT stride = lfCore.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpu = g.resize_heap->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr += static_cast<SIZE_T>(slot) * 2 * stride;
@@ -2444,8 +2444,33 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         return ok;
     };
     NVSDK_NGX_Result status = NVSDK_NGX_Result_Fail;
+    // Slot 2 is reserved for the optional first pass. Keep the native color
+    // as the residual anchor and preserve the original depth and MV extents.
+    const bool scaleFirst=scaled && scaled->handles[2];
+    const auto firstSize=scaleFirst ? scaled->sizes[2] : NrScalePlan::Size{nw,nh};
+    auto transitionFirst=[](ID3D12Resource* r,bool read) {
+        const auto u=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const auto s=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const auto barrier=Barrier(r,read ? u : s,read ? s : u);
+        lfCore.cmd->ResourceBarrier(1,&barrier);
+    };
+    if (scaleFirst) {
+        dlss5::DispatchResize(nr_color,nw,nh,scaled->inputs[2],firstSize.w,firstSize.h,
+            DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,2);
+        transitionFirst(scaled->inputs[2],true);
+        auto* params=dlss5::g.params;
+        params->Set("DLSSNR.Color",scaled->inputs[2]);
+        params->Set("DLSSNR.Output",scaled->outputs[2]);
+        params->Set("DLSSNR.ColorSubrectWidth",firstSize.w);
+        params->Set("DLSSNR.ColorSubrectHeight",firstSize.h);
+        params->Set("DLSSNR.OutputSubrectWidth",firstSize.w);
+        params->Set("DLSSNR.OutputSubrectHeight",firstSize.h);
+        params->Set("DLSSNR.MVecScaleX",float(firstSize.w)/float(nw));
+        params->Set("DLSSNR.MVecScaleY",float(firstSize.h)/float(nh));
+        params->Set("DLSSNR.Reset",(resetHistory || scaled->reset) ? 1u : 0u);
+    }
     if (timing) dlss5::nrTimer.stamp(0);
-    if (!evaluatePass(dlss5::g.feature, &status))
+    if (!evaluatePass(scaleFirst ? scaled->handles[2] : dlss5::g.feature, &status))
     {
         DropCommands();
         return false;
@@ -2453,6 +2478,19 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
 
     UINT acceptedPasses = NVSDK_NGX_FAILED(status) ? 0u : 1u;
     if (timing) { dlss5::nrTimer.stamp(1); timedPasses = acceptedPasses; }
+    if (scaleFirst) {
+        if (NVSDK_NGX_FAILED(status)) {
+            scaled->failed=true;
+            Trace("[NR-scale] first pass failed %08X; revert to native",unsigned(status));
+            DropCommands();
+            return false;
+        }
+        transitionFirst(scaled->outputs[2],true);
+        dlss5::ScaleResolve(2,nr_color,scaled->inputs[2],scaled->outputs[2],nr_result,
+                            depth_tex,g_dlss5_depth.w,g_dlss5_depth.h);
+        transitionFirst(scaled->inputs[2],false);
+        transitionFirst(scaled->outputs[2],false);
+    }
     static unsigned dualNrChecks = 0;
     if (dualNrChecks % 300 == 0)
         Trace("[DualGPU] NR requested passes=%u active banks=%u pingpong=%d timing=%d",

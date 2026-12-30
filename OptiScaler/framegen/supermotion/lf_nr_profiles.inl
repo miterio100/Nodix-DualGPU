@@ -2,10 +2,10 @@
 // receiver DIRECT queue. Each read/write switch has an explicit transition.
 // Parameter blocks, descriptors and queries still rotate on their own fences.
 struct ScaleProfile {
-    NrScalePlan::Size sizes[2]{};
-    NVSDK_NGX_Handle* handles[2]{};
-    ID3D12Resource* inputs[2]{};
-    ID3D12Resource* outputs[2]{};
+    NrScalePlan::Size sizes[3]{};
+    NVSDK_NGX_Handle* handles[3]{};
+    ID3D12Resource* inputs[3]{};
+    ID3D12Resource* outputs[3]{};
     UINT width=0,height=0;
     UINT64 mark=0;
     bool fused=false, failed=false, reset=true;
@@ -26,10 +26,12 @@ static void ClearScaleProfiles() {
 static ScaleProfile* SelectScaleProfile(UINT w,UINT h) {
     const auto& cfg=ScaleOptions();
     if ((!cfg.perPass && !cfg.axes) || !scaleHeap || !scalePso || !scaleRoot) return nullptr;
-    NrScalePlan::Size dims[2]{};
+    NrScalePlan::Size dims[3]{};
+    static const UINT first=ScaleConfig::read("NODIX_NR_PASS1",100);
+    dims[2]=NrScalePlan::Dimensions(w,h,first,false,first);
     for (UINT i=0;i<2;++i)
         dims[i]=NrScalePlan::Dimensions(w,h,cfg.percent[cfg.perPass ? i : 0],cfg.axes,cfg.vertical[i]);
-    if (NrScalePlan::Same(dims[0],{w,h}) && NrScalePlan::Same(dims[1],{w,h})) return nullptr;
+    if (first==100 && NrScalePlan::Same(dims[0],{w,h}) && NrScalePlan::Same(dims[1],{w,h})) return nullptr;
     const UINT count=cfg.cache ? 2u : 1u;
     for (UINT i=0;i<count;++i) {
         auto& p=scaleProfiles[i];
@@ -53,21 +55,21 @@ static ScaleProfile* SelectScaleProfile(UINT w,UINT h) {
     p.width=w; p.height=h;
     p.fused=cfg.overlap && NrScalePlan::Same(dims[0],dims[1]);
     p.failed=true;
-    for (UINT i=0;i<2;++i) {
+    for (UINT i=0;i<(first==100 ? 2u : 3u);++i) {
         const auto size=dims[i];
         p.sizes[i]=size;
         const auto fmt=DXGI_FORMAT_R8G8B8A8_UNORM;
-        if (!i || !p.fused)
+        if (i!=1 || !p.fused)
             p.inputs[i]=MakeTex(size.w,size.h,fmt,true,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         p.outputs[i]=MakeTex(size.w,size.h,fmt,true,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if ((!p.inputs[i] && (!i || !p.fused)) || !p.outputs[i] ||
+        if ((!p.inputs[i] && (i!=1 || !p.fused)) || !p.outputs[i] ||
             !CreateOneFeature(size.w,size.h,0,&p.handles[i])) {
-            Trace("[NR-scale] pass %u unavailable, falling back to native",i+2);
+            Trace("[NR-scale] pass %u unavailable, falling back to native",i==2 ? 1u : i+2);
             return nullptr;
         }
     }
     p.failed=false;
     Trace("[NR-scale] A %ux%u / %ux%u / %ux%u fused=%d async=%d depth=%d cache=%u",
-          w,h,dims[0].w,dims[0].h,dims[1].w,dims[1].h,p.fused,cfg.overlap,cfg.protectEdges,count);
+          dims[2].w,dims[2].h,dims[0].w,dims[0].h,dims[1].w,dims[1].h,p.fused,cfg.overlap,cfg.protectEdges,count);
     return &p;
 }

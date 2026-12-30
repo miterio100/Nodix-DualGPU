@@ -74,3 +74,8 @@ foreach ($case in "Native","Balanced","PerPass","Axes","PerPass,Depth","PerPass,
     if ($sizes -ne $want) {throw "NR $case sizes $sizes"}
     Write-Host "NR $case OK"
 }
+
+$probe=& "$PSScriptRoot/../Test-DualGPU.ps1" -Executable "$PSHOME/pwsh.exe" -NrScale Custom -NrOptions PerPass,Async,Depth,Cache -Pass1 90 -Pass2 80 -Pass3 80 -Preview
+foreach ($i in 1..3) {
+    if (($probe | Where-Object Name -eq "NODIX_NR_PASS$i").Value -ne @("90","80","80")[$i-1]) { throw "Bad NR scale for pass $i" }
+}

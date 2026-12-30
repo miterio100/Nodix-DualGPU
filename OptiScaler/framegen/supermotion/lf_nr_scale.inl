@@ -66,7 +66,7 @@ static void ScaleResolve(UINT pass, ID3D12Resource* anchor, ID3D12Resource* inpu
         Trace("[NR-scale] depth guard=%d guide=%ux%u format=%u",int(guard),zw,zh,UINT(z.Format));
     }
     const UINT stride=lfCore.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    const UINT offset=(lfCore.ring_slot*2+pass)*5*stride;
+    const UINT offset=(lfCore.ring_slot*3+pass)*5*stride;
     auto cpu=scaleHeap->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr+=offset;
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};

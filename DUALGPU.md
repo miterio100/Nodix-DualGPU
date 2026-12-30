@@ -593,3 +593,4 @@ actual dimensions, fused mode, depth guard, and counts of accepted scaled,
 native and partial frames. Verify [ViT] and timing logs too. Per-pass stamps
 cover NGX evaluations only. Compare end-to-end latency and full GPU times
 including downsampling and resolve. Measure the same scene after warm-up.
+Custom also supports -Pass1 90 -Pass2 80 -Pass3 80 with -NrOptions PerPass,Async,Depth,Cache. NODIX_NR_PASS1 defaults to 100. Reduced first passes resolve back onto the full-size anchor before the two refinements.

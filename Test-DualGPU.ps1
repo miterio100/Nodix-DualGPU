@@ -35,6 +35,7 @@ param(
     [string[]]$QueuePipeline,
     [ValidateSet("Native","Balanced","Custom")][string]$NrScale,
     [ValidateSet("PerPass","Axes","Async","Depth","Cache")][string[]]$NrOptions,
+    [ValidateRange(25,100)][int]$Pass1=100,
     [ValidateRange(25,100)][int]$Pass2=90,
     [ValidateRange(25,100)][int]$Pass3=90,
     [ValidateRange(25,100)][int]$Pass2Y=100,
@@ -47,7 +48,7 @@ if ($NrOptions -and !$NrScale) { $NrScale="Custom" }
 if ($NrScale) {
     if ($QueuePipeline -and ($QueuePipeline.Count -ne 1 -or $QueuePipeline[0] -ne "Base")) { throw "Use QueuePipeline Base for NR tests." }
     $QueuePipeline=@("Base")
-    if ($NrScale -ne "Custom" -and ($NrOptions -or ($PSBoundParameters.Keys -match '^Pass[23]Y?$'))) {
+    if ($NrScale -ne "Custom" -and ($NrOptions -or ($PSBoundParameters.Keys -match '^Pass[123]Y?$'))) {
         throw "Use Custom to override the NR presets."
     }
     if ($NrScale -eq "Balanced") {
@@ -262,6 +263,7 @@ if ($NrScale) {
     foreach($key in $nrFlags.Keys) {
         $start.EnvironmentVariables["NODIX_NR_$($nrFlags[$key])"]=[string][int]($NrOptions -contains $key)
     }
+    $start.EnvironmentVariables["NODIX_NR_PASS1"]=[string]$Pass1
     $start.EnvironmentVariables["NODIX_NR_PASS2"]=[string]$Pass2
     $start.EnvironmentVariables["NODIX_NR_PASS3"]=[string]$Pass3
     $start.EnvironmentVariables["NODIX_NR_PASS2_Y"]=[string]$Pass2Y
