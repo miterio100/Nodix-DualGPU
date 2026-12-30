@@ -6,6 +6,7 @@
 // next launch. An explicit 0 or 1 overrides a saved switch for one run.
 struct NodixDualProfile {
     bool gate, deferPresent, retire, decision, overlap;
+    bool directGuide, fuseGuide, earlyGuide, chunks, schedulePcie;
     bool menu;
     int passes, first, second, third;
     bool separateScales() const { return menu && (passes == 2 || passes == 3); }
@@ -27,6 +28,11 @@ inline const NodixDualProfile& DualStartup()
             flag("NODIX_EARLY_RETIREMENT", c->DualEarlyRetirement.value_or_default()),
             flag("NODIX_ASYNC_DECISION", c->DualAsyncDecision.value_or_default()),
             flag("NODIX_TRANSFER_OVERLAP", c->DualTransferOverlap.value_or_default()),
+            flag("NODIX_DIRECT_GUIDE_CAPTURE", c->DualDirectGuideCapture.value_or_default()),
+            flag("NODIX_FUSED_GUIDE_PACK", c->DualFusedGuidePack.value_or_default()),
+            flag("NODIX_EARLY_GUIDE_EXPORT", c->DualEarlyGuideExport.value_or_default()),
+            flag("NODIX_CHUNKED_COLOR", c->DualChunkedColor.value_or_default()),
+            flag("NODIX_PCIE_SCHEDULING", c->DualPcieScheduling.value_or_default()),
             c->DualUseMenu.value_or_default(),
             std::clamp(c->DualPasses.value_or_default(), 1, 6),
             std::clamp(c->DualPass1.value_or_default(), 25, 100),

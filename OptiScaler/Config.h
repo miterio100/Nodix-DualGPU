@@ -450,6 +450,11 @@ class Config
     CustomOptional<bool> DualEarlyRetirement { false };
     CustomOptional<bool> DualAsyncDecision { false };
     CustomOptional<bool> DualTransferOverlap { false };
+    CustomOptional<bool> DualDirectGuideCapture { false };
+    CustomOptional<bool> DualFusedGuidePack { false };
+    CustomOptional<bool> DualEarlyGuideExport { false };
+    CustomOptional<bool> DualChunkedColor { false };
+    CustomOptional<bool> DualPcieScheduling { false };
     CustomOptional<bool> DualUseMenu { false };
     CustomOptional<int> DualPasses { 3 };
     CustomOptional<int> DualPass1 { 100 };

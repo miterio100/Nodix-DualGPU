@@ -5628,6 +5628,12 @@ static void DrawNodixDualSettings(Config* config)
         toggle("Early Retirement##dual", config->DualEarlyRetirement);
         toggle("Async FG Decision##dual", config->DualAsyncDecision);
         toggle("Transfer Overlap##dual", config->DualTransferOverlap);
+        ImGui::SeparatorText("4090 capture and PCIe");
+        toggle("Direct Guide Capture##dual", config->DualDirectGuideCapture);
+        toggle("Fused Guide Pack##dual", config->DualFusedGuidePack);
+        toggle("Early Guide Export##dual", config->DualEarlyGuideExport);
+        toggle("Chunked Color Transfer##dual", config->DualChunkedColor);
+        toggle("PCIe Scheduling##dual", config->DualPcieScheduling);
         ImGui::TextWrapped("Launcher flags for individual experiments take priority over these checkboxes.");
     }
 }

@@ -66,7 +66,8 @@ class DualFrameRelay
         UINT64 hz=0;
         bool tried=false;
         void start(ID3D12Device* dev, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list) {
-            if (!stages()) return;
+            static const bool profilePlanes=enabled("NODIX_PROFILE_COPY");
+            if (!stages() && !profilePlanes) return;
             if (!tried) {
                 tried=true;
                 D3D12_QUERY_HEAP_DESC desc{};
@@ -102,7 +103,7 @@ class DualFrameRelay
     struct Slot : Storage
     {
         Span packTime,uploadTime,guideTime,colorTime,decodeTime;
-        bool traced=false;
+        bool traced=false, planeSample=false;
         Storage color;
         Commands download, fetchColor, decode;
         Ptr<Texture> guideIn,guideOut,colorIn;
@@ -114,7 +115,9 @@ class DualFrameRelay
         Ptr<ID3D12DescriptorHeap> views;
         Commands send, receive, copy, convert;
         Ptr<Texture> zTemp, mvTemp;
-        Ptr<ID3D12DescriptorHeap> zViews;
+        Ptr<ID3D12DescriptorHeap> zViews, guideViews;
+        Storage tail;
+        Commands sendTail, fetchTail;
         Ptr<Texture> ticks;
         Ptr<ID3D12QueryHeap> queries, copyQueries;
         Ptr<Texture> copyTicks;
@@ -167,7 +170,7 @@ class DualFrameRelay
         D3D12_RANGE read{0,24}, none{};
         if (RELAY_FAILED(s.ticks->Map(0,&read,&p))) return false;
         const auto* t=static_cast<const UINT64*>(p);
-        if (frequency && t[1]>=t[0]) {
+        if (frequency && t[0] && t[1]>=t[0]) {
             packMs+=1000.0*double(t[1]-t[0])/double(frequency);
             if (!samples && clockStats.overlap) clockStats.calibrate(producer,copier.Get());
             if (previousEnd && t[0]>=previousEnd) {
@@ -508,6 +511,7 @@ void main(uint3 p : SV_DispatchThreadID) {
         nrMotion=s.motion.Get();
         return true;
     }
+#include "PackGuides.inl"
 #include "PlaneFlow.inl"
 public:
     bool attachPlanes(ID3D12CommandQueue* q) {
@@ -677,6 +681,7 @@ public:
                      seq, unsigned(seq % Count), slotWaitMs, expectedConsumed, completedBeforeReuse,
                      consumed ? consumed->GetCompletedValue() : 0);
         }
+        readPlanes(s);
         if(s.traced){
             LOG_INFO("[stage] frame={} slot={} consumed={} waitMs={} pack4090={} color4090={} guides5080={} color5080={} decode5080={}",s.mark,unsigned(seq%Count),completedBeforeReuse,slotWaitMs,s.packTime.read(),s.uploadTime.read(),s.guideTime.read(),s.colorTime.read(),s.decodeTime.read());
             s.traced=false;
@@ -747,6 +752,9 @@ public:
             fp[i].Offset=total;
             total+=(bytes+511)&~UINT64(511);
         }
+        // s.mark is retired on both adapters. Collect exactly once, even
+        // across transitions between the loading screen and plane transport.
+        if (!prepareTiming(s,producer)) return false;
         if (data.planeFlow && planes) {
             if (!sendPlanes(s,data,consumer,fp[0],fp[1].Offset)) return false;
         } else {
@@ -789,7 +797,6 @@ public:
             LOG_INFO("[DualGPU] wire active={} Z16={} MV24={} color={} raw={} prefix={} optional={}",
                 wire.enabled,codec.z,codec.mv,codec.rgb,total,wire.prefix,wire.extra);
         if (!reserve(s,total+(wire.enabled?16:0)) || !s.send.begin(game.Get(),lastError) || !s.receive.begin(neural.Get(),lastError)) return false;
-        if (!prepareTiming(s,producer)) return false;
         auto out=s.send.list.Get(); auto in=s.receive.list.Get();
         s.hadConversion=convertZ;
         const bool separate=convertZ && !data.relayBatch;

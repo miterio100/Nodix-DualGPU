@@ -482,6 +482,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             DualEarlyRetirement.set_from_config(readBool("NodixDual", "EarlyRetirement"));
             DualAsyncDecision.set_from_config(readBool("NodixDual", "AsyncDecision"));
             DualTransferOverlap.set_from_config(readBool("NodixDual", "TransferOverlap"));
+            DualDirectGuideCapture.set_from_config(readBool("NodixDual", "DirectGuideCapture"));
+            DualFusedGuidePack.set_from_config(readBool("NodixDual", "FusedGuidePack"));
+            DualEarlyGuideExport.set_from_config(readBool("NodixDual", "EarlyGuideExport"));
+            DualChunkedColor.set_from_config(readBool("NodixDual", "ChunkedColor"));
+            DualPcieScheduling.set_from_config(readBool("NodixDual", "PcieScheduling"));
             DualUseMenu.set_from_config(readBool("NodixDual", "UseMenu"));
             DualPasses.set_from_config(readInt("NodixDual", "Passes"));
             DualPass1.set_from_config(readInt("NodixDual", "Pass1"));
@@ -1994,6 +1999,11 @@ bool Config::SaveIni()
         ini.SetValue("NodixDual", "EarlyRetirement", GetBoolValue(Instance()->DualEarlyRetirement.value_for_config()).c_str());
         ini.SetValue("NodixDual", "AsyncDecision", GetBoolValue(Instance()->DualAsyncDecision.value_for_config()).c_str());
         ini.SetValue("NodixDual", "TransferOverlap", GetBoolValue(Instance()->DualTransferOverlap.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "DirectGuideCapture", GetBoolValue(Instance()->DualDirectGuideCapture.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "FusedGuidePack", GetBoolValue(Instance()->DualFusedGuidePack.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "EarlyGuideExport", GetBoolValue(Instance()->DualEarlyGuideExport.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "ChunkedColor", GetBoolValue(Instance()->DualChunkedColor.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "PcieScheduling", GetBoolValue(Instance()->DualPcieScheduling.value_for_config()).c_str());
         ini.SetValue("NodixDual", "UseMenu", GetBoolValue(Instance()->DualUseMenu.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Passes", GetIntValue(Instance()->DualPasses.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Pass1", GetIntValue(Instance()->DualPass1.value_for_config()).c_str());

@@ -49,6 +49,17 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fxc.FullName /T cs_5_0 /E main /D DECODE=1 /Fo "$path.dec" $path
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $pack = Get-Content OptiScaler/framegen/supermotion/PackGuides.inl -Raw
+          $guide = [regex]::Match($pack, '(?s)R"GUIDE\((.*?)\)GUIDE"')
+          if (!$guide.Success) { throw "Missing guide shader" }
+          $guide.Groups[1].Value | Set-Content $path -Encoding ascii
+          foreach ($variant in 1,2,3) {
+            $opts = @()
+            if ($variant -band 1) { $opts += @('/D','DIRECT_GUIDE=1') }
+            if ($variant -band 2) { $opts += @('/D','FUSE_GUIDES=1') }
+            & $fxc.FullName /T cs_5_0 /E main @opts /Fo "$path.pack$variant" $path
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           $cache = Get-Content OptiScaler/framegen/supermotion/lf_edit_cache.inl -Raw
           $shader = [regex]::Match($cache, '(?s)R"EC\((.*?)\)EC"')
           if (!$shader.Success) { throw "Missing NR edit cache shader" }

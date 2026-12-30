@@ -624,3 +624,32 @@ to 0 or 1 to override that box for one run.
 | Transfer Overlap | NODIX_TRANSFER_OVERLAP | Queue guide download and decode ahead of colour submission on the Receiver COPY path. |
 
 Leave legacy NODIX_ADAPTIVE_PRESENT and NODIX_QP_WATCH off for baseline comparisons.
+
+## Dual GPU capture and PCIe experiments
+
+Keep the installed INI and the 100/70/70 launcher. In the Super Motion settings
+open NODIX Dual GPU, then 4090 capture and PCIe. Save and restart. Leave
+Transfer Overlap enabled. The five new switches default to off.
+
+| Test | Menu / environment variable | Scope |
+|---|---|---|
+| Direct | Direct Guide Capture / NODIX_DIRECT_GUIDE_CAPTURE | Read the owned R16G16 motion snapshot directly in the encoder. Keep ValidNow copies. A denied SRV falls back to the original encoder. |
+| Fused | Fused Guide Pack / NODIX_FUSED_GUIDE_PACK | Write Z16 and MV24 to non-overlapping ranges in one dispatch. Works with staged or direct motion. |
+| Early | Early Guide Export / NODIX_EARLY_GUIDE_EXPORT | Enable the existing queue submission tap. Match ticket and both owned resources. Fall back at Present on a miss. |
+| Chunks | Chunked Color Transfer / NODIX_CHUNKED_COLOR | Two independent shared buffers. Receiver COPY can fetch the head while sender COPY exports the tail. |
+| Schedule | PCIe Scheduling / NODIX_PCIE_SCHEDULING | A GPU credit holds the next guide upload only if the previous colour has not reached receiver memory. No wait on the current pair. |
+
+Use Test-DualGPU.ps1 -Executable <path> -PcieProfile Base -Preview to inspect
+the baseline. Replace Base with Direct, Fused, Early, Chunks, Schedule or All.
+Remove -Preview and supply the game arguments to run. Leave Use custom NR profile
+off for the scripted runs. All seven use Receiver COPY, Transfer Overlap, FIFO,
+Split, TwoPairs, ViT Reuse and model A at 100/70/70.
+
+NODIX_PROFILE_COPY=1 enables diagnostic timing in those runs. Match the
+[NodixDual] plane counters to confirm actual hits. Zero creditWaits means no
+backpressure was necessary. During plane transport, timeline COPY measures
+colour export only, including both stripes. The separate plane ms report measures
+guide packing, guide export, colour export, both fetches and decode. An unavailable
+timestamp reads -1. PreDLSS is elapsed time from the end of the prior producer
+submission to the next matched DLSS start, including idle time. Do not add
+overlapping spans or treat them as guaranteed savings.

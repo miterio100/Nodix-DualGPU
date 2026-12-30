@@ -40,10 +40,21 @@ param(
     [ValidateRange(25,100)][int]$Pass3=90,
     [ValidateRange(25,100)][int]$Pass2Y=100,
     [ValidateRange(25,100)][int]$Pass3Y=100,
+    [ValidateSet("Base","Direct","Fused","Early","Chunks","Schedule","All")]
+    [string[]]$PcieProfile,
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if ($PcieProfile) {
+    if ($PcieProfile.Count -gt 1 -and ($PcieProfile -contains "Base" -or $PcieProfile -contains "All")) {
+        throw "Use Base or All alone."
+    }
+    $NrScale="Custom"
+    $NrOptions=@("PerPass","Axes","Async","Depth","Cache")
+    $Pass1=100
+    $Pass2=$Pass3=$Pass2Y=$Pass3Y=70
+}
 if ($NrOptions -and !$NrScale) { $NrScale="Custom" }
 if ($NrScale) {
     if ($QueuePipeline -and ($QueuePipeline.Count -ne 1 -or $QueuePipeline[0] -ne "Base")) { throw "Use QueuePipeline Base for NR tests." }
@@ -269,6 +280,18 @@ if ($NrScale) {
     $start.EnvironmentVariables["NODIX_NR_PASS2_Y"]=[string]$Pass2Y
     $start.EnvironmentVariables["NODIX_NR_PASS3_Y"]=[string]$Pass3Y
     $start.EnvironmentVariables["SM_DLSS5_FG_MAX_H"]="0"
+}
+if ($PcieProfile) {
+    $switches=@{Direct="DIRECT_GUIDE_CAPTURE"; Fused="FUSED_GUIDE_PACK"; Early="EARLY_GUIDE_EXPORT"; Chunks="CHUNKED_COLOR"; Schedule="PCIE_SCHEDULING"}
+    foreach ($key in $switches.Keys) {
+        $start.EnvironmentVariables["NODIX_$($switches[$key])"]=[string][int]($PcieProfile -contains "All" -or $PcieProfile -contains $key)
+    }
+    foreach($flag in "ADAPTIVE_GATE","DEFERRED_PRESENT","EARLY_RETIREMENT","ASYNC_DECISION") {
+        $start.EnvironmentVariables["NODIX_$flag"]="0"
+    }
+    $start.EnvironmentVariables["NODIX_TRANSFER_OVERLAP"]="1"
+    $start.EnvironmentVariables["NODIX_PROFILE_COPY"]="1"
+    $start.EnvironmentVariables["NODIX_NR_PASS_TIMING"]="1"
 }
 if ($Preview) {
     $start.EnvironmentVariables.GetEnumerator() | Where-Object Key -Match '^(NODIX_|SM_|LF_PHASE$)' |

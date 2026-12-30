@@ -79,3 +79,15 @@ $probe=& "$PSScriptRoot/../Test-DualGPU.ps1" -Executable "$PSHOME/pwsh.exe" -NrS
 foreach ($i in 1..3) {
     if (($probe | Where-Object Name -eq "NODIX_NR_PASS$i").Value -ne @("90","80","80")[$i-1]) { throw "Bad NR scale for pass $i" }
 }
+
+$pcs=@{Direct="DIRECT_GUIDE_CAPTURE"; Fused="FUSED_GUIDE_PACK"; Early="EARLY_GUIDE_EXPORT"; Chunks="CHUNKED_COLOR"; Schedule="PCIE_SCHEDULING"}
+foreach($case in @('Base','All')+@($pcs.Keys)) {
+    $got=@{}
+    & "$PSScriptRoot/../Test-DualGPU.ps1" -Executable "$PSHOME/pwsh.exe" -PcieProfile $case -Preview |
+        ForEach-Object { $got[$_.Name]=$_.Value }
+    $baseline=@{NR_PASS1=100; NR_PASS2=70; NR_PASS2_Y=70; NR_PASS3=70; NR_PASS3_Y=70; NR_PASSES=3;
+        RECEIVER_COPY_QUEUE=1; TRANSFER_OVERLAP=1; PROFILE_COPY=1; NR_MODEL="A"; QP_SPLIT=1; QP_TWO_PAIRS=1}
+    foreach($key in $pcs.Keys){ $baseline[$pcs[$key]]=[int]($case -eq 'All' -or $case -eq $key) }
+    foreach($key in $baseline.Keys){if($got["NODIX_$key"] -ne [string]$baseline[$key]){throw "PCIe $case mismatch $key"}}
+    Write-Host "PCIe $case OK"
+}
