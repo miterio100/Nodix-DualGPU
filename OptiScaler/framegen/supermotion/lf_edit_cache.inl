@@ -1,4 +1,4 @@
-// Interval-two temporal edit cache inspired by janblade's DlssNrEditCache.
+// Interval-two/three temporal edit cache inspired by janblade's DlssNrEditCache.
 // History lives on the receiving DIRECT queue, independent of the NR banks.
 static constexpr char kEditHlsl[] = R"EC(
 cbuffer Args : register(b0) { uint2 sizePx; uint2 zSize; uint mode; uint fade; uint inverted; };
@@ -36,7 +36,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     const float eps=.0005;
     float3 change=0;
     float trust=0;
-    if(mode==1 || fade!=0) {
+    float2 toAnchor=mv;
+    if(mode==1 || mode==3 || fade!=0) {
         float4 hist=historyTex.SampleLevel(clampSampler,prev,0);
         float4 aux=auxTex.SampleLevel(clampSampler,prev,0);
         float oldLum=aux.z;
@@ -46,8 +47,18 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         trust*=1-smoothstep(.15,.65,abs(lum-oldLum)/(.05+max(lum,oldLum)));
         trust*=1-smoothstep(.012,.055,length(mv/sizePx));
         change=hist.rgb*trust;
+        if(mode==3) {
+            // Sample the preceding displacement at the reprojected position.
+            // Keep motion independent of colour rejection for the next NGX call.
+            if(inside && all(isfinite(aux.xy))) toAnchor+=aux.xy;
+            float2 anchorUV=uv+toAnchor/sizePx;
+            if(any(anchorUV<0) || any(anchorUV>1) || hist.a<=0) {
+                trust=0;
+                change=0;
+            }
+        }
     }
-    auxOut[p]=float4(mv,lum,logZ);
+    auxOut[p]=float4(toAnchor,lum,logZ);
     if(mode==0) {
         float4 answer=answerTex[p];
         float3 fresh=clamp(log2((answer.rgb*answer.rgb+eps)/(light+eps)),-4.0,4.0);
@@ -72,7 +83,15 @@ struct EditCache {
     UINT width=0,height=0,last=0,refreshes=0,hits=0;
     UINT zw=0,zh=0,inverted=0;
     int settings[5]{};
-    bool valid=false, skipped=false, disabled=false;
+    bool valid=false, disabled=false;
+    UINT skipped=0;
+    static UINT interval() {
+        static const UINT value=[] {
+            char v[4]{};
+            return GetEnvironmentVariableA("NODIX_NR_CACHE_INTERVAL",v,sizeof(v))==1 && v[0]=='3' ? 3u : 2u;
+        }();
+        return value;
+    }
     bool updateSettings() {
         const int current[]={int(smOpt.dlss5_style.load()), int(smOpt.dlss5_intensity.load()),
             int(smOpt.dlss5_tone.load()),int(smOpt.dlss5_structure.load()),int(smOpt.dlss5_skin.load())};
@@ -91,7 +110,8 @@ struct EditCache {
         for(auto t:{&anchor,&metadata,&carried,&previous,&combined})
             if(*t){ (*t)->Release(); *t=nullptr; }
         width=height=0;
-        valid=skipped=false;
+        valid=false;
+        skipped=0;
     }
     bool ensure(UINT w,UINT h) {
         if(!pso || !heap || disabled) return false;
@@ -106,10 +126,11 @@ struct EditCache {
             clear(); disabled=true; Trace("[EditCache] allocation failed, full NR"); return false;
         }
         width=w; height=h;
-        Trace("[EditCache] receiver %ux%u interval=2 depth/motion guard enabled",w,h);
+        Trace("[EditCache] receiver %ux%u interval=%u depth/motion guard enabled",w,h,interval());
         return true;
     }
-    // 0 capture, 1 reuse, 2 compose current -> last evaluated motion.
+    // 0 capture, 1 first reuse, 2 compose current -> last evaluated motion,
+    // 3 second reuse (read carried, overwrite the old anchor, then exchange).
     void dispatch(UINT mode,Tex* base,Tex* mv,Tex* depth,Tex* answer,Tex* output,bool blend) {
         constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -149,6 +170,12 @@ struct EditCache {
         if(answer) transition(answer,read,write);
         if(mode==2) transition(combined,write,read);
         else {transition(a,write,read);transition(b,write,read);}
+        if(mode==3) {
+            // Descriptors already recorded in the ring retain their resources.
+            // Both compose and refresh now read the second carried frame.
+            std::swap(anchor,carried);
+            std::swap(metadata,previous);
+        }
     }
 };
 static EditCache editCache;
