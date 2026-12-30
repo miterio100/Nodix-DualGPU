@@ -199,6 +199,13 @@ NvAPI_Status __stdcall NvApiHooks::hkNvAPI_DRS_GetSetting(NvDRSSessionHandle hSe
     return result;
 }
 
+// Use the current trampoline, never the detoured export or a cached trampoline after unhook.
+void* NodixVit::QueryOriginal(unsigned id)
+{
+    const auto query = NvApiHooks::o_NvAPI_QueryInterface;
+    return query && query != &NvApiHooks::hkNvAPI_QueryInterface ? query(id) : nullptr;
+}
+
 void* __stdcall NvApiHooks::hkNvAPI_QueryInterface(unsigned int InterfaceId)
 {
     // Frame generation reports its multiplier through Reflex Sync, OptiScaler's own FG output reports its own

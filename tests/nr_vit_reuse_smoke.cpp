@@ -2,6 +2,7 @@
 // cl /std:c++20 /EHsc tests/nr_vit_reuse_smoke.cpp
 #include "../OptiScaler/vit/DlssNrVitReuse.h"
 
+#include "../OptiScaler/vit/VitCopyApi.h"
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -95,6 +96,26 @@ static bool Kept(const Result& r)
 
 int main()
 {
+    {
+        // NGX requested CreateCuFunction only. The other three must be queried once.
+        struct Table { void *module, *function, *releaseFunction, *releaseModule; };
+        int original=0, resolved=0, queries=0;
+        Table table{nullptr,&original,nullptr,nullptr};
+        auto query=[&](unsigned id)->void*{
+            ++queries;
+            CHECK(id==0xad1a677d || id==0xdf295ea6 || id==0x41c65285);
+            return &resolved;
+        };
+        CHECK(!NodixVit::ResolveCopy(table,query));
+        CHECK(table.function==&original && queries==3);
+        CHECK(!NodixVit::ResolveCopy(table,query) && queries==3);
+        for(unsigned missing : {0xad1a677du,0xe2436e22u,0xdf295ea6u,0x41c65285u}){
+            Table incomplete{};
+            CHECK(NodixVit::ResolveCopy(incomplete,[&](unsigned id)->void*{
+                return id==missing ? nullptr : &resolved;
+            })!=nullptr);
+        }
+    }
     int a = 0, b = 0;
 
     // kernel names of both variants (fp8 chained and the plain fp16 ones) map to the range roles
