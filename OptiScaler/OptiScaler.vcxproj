@@ -741,6 +741,9 @@
     <ClCompile Include="misc\DeferredRelease.cpp" />
     <ClCompile Include="nvapi\fakenvapi.cpp" />
     <ClCompile Include="nvapi\NvApiHooks.cpp" />
+    <ClCompile Include="vit\NodixVit.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="nvapi\NvApiTypes.cpp" />
     <ClCompile Include="hooks\Reflex_Hooks.cpp" />
     <ClCompile Include="resource_tracking\ResTrack_dx11.cpp" />

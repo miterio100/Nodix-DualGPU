@@ -21,11 +21,13 @@ param(
     [ValidateSet("A","B")][string]$NrModel,
     [ValidateRange(1,3)][int]$NrPasses,
     [ValidateSet("Legacy","Fifo","Async")][string]$Presenter="Fifo",
-    [ValidateSet("On","Off")][string]$EditCache="On",
+    [ValidateSet("On","Off")][string]$EditCache="Off",
+    [ValidateSet("Base","Reuse","Copy")][string]$VitProfile="Base",
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if ($VitProfile -ne "Base" -and $EditCache -eq "On") { throw "ViT requires EditCache Off." }
 if (!$PlanePath -and !$Producer -and !$Transport -and !$ColorPath -and !$PairPolicy -and !$PSBoundParameters.ContainsKey("Profile") -and !$ReuseGuides) {
     $PlanePath=@("Receiver")
     if (!$NrModel) { $NrModel="A" }
@@ -153,6 +155,7 @@ if ($PlanePath) {
         $start.EnvironmentVariables[$planes[$key]]=if ($PlanePath -contains "All" -or $PlanePath -contains $key) { "1" } else { "0" }
     }
 }
+$start.EnvironmentVariables["NODIX_VIT_MODE"] = (@{Base="0";Reuse="1";Copy="2"})[$VitProfile]
 $start.EnvironmentVariables["NODIX_NR_EDIT_CACHE"] = if ($EditCache -eq "On") { "1" } else { "0" }
 $start.EnvironmentVariables["NODIX_REAL_FIFO"] = if ($Presenter -eq "Legacy") { "0" } else { "1" }
 $start.EnvironmentVariables["NODIX_ASYNC_RESCUE"] = if ($Presenter -eq "Async") { "1" } else { "0" }

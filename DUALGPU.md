@@ -364,9 +364,30 @@ image quality or presentation. Measure real FPS separately from generated FPS.
 
 ## Real-frame recovery in the dual NGX 2x presenter
 
+### Receiver ViT profiles
+
+Restart between profiles. In Test-DualGPU.ps1 use -VitProfile Base, Reuse or Copy
+with -EditCache Off (default), -NrModel A -NrPasses 3 and the default FIFO
+and Receiver COPY profile. Keep dlss5_scale=100. For an existing launcher,
+set NODIX_VIT_MODE to 0, 1 or 2 respectively before starting Darner.
+
+0 is the default full evaluation. 1 enables direct alternate-frame ViT reuse
+on recognised FP8 launches only. 2 requests private snapshots for FP8 or
+plain FP16. Both experiments turn off the picture edit cache. All three
+NGX evaluations run on each source frame. Each feature has independent
+history with the same real-frame parity. Cuts and gaps force fresh work.
+The scope is limited to the receiver NR evaluation thread and command list.
+These experimental driver entrypoints may change with the driver or DLL.
+
+Inspect [ViT] in engine.log. Confirm accepted=3 and rising reused counts
+for Reuse, or rising saves and restores for Copy. Zero counts, an unknown
+kernel set or a disabled filter do not demonstrate acceleration. A failed
+restore fails that evaluation rather than using an unverified output.
+Measure per-pass time, real FPS, latency and camera-motion flicker separately.
+
 ### Receiver NR edit cache
 
-NODIX_NR_EDIT_CACHE=1 (default) or Test-DualGPU.ps1 -EditCache On enables
+NODIX_NR_EDIT_CACHE=1 or Test-DualGPU.ps1 -EditCache On enables
 interval two for model A, three passes with full-size native motion and
 readable depth at 100% resolution. Use -EditCache Off or NODIX_NR_EDIT_CACHE=0
 for the control. Restart between runs. The standalone game launcher sets

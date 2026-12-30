@@ -81,9 +81,10 @@ struct EditCache {
         return same;
     }
     static bool enabled() {
+        if (NodixVit::Mode()) return false;
         static const bool on=[] {
             char v[16]{};
-            return !GetEnvironmentVariableA("NODIX_NR_EDIT_CACHE",v,sizeof(v)) || v[0]=='1';
+            return GetEnvironmentVariableA("NODIX_NR_EDIT_CACHE",v,sizeof(v))==1 && v[0]=='1';
         }();
         return on;
     }

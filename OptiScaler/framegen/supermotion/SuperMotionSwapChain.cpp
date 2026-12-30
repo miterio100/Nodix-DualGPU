@@ -1,6 +1,7 @@
 #include <pch.h>
 #include "SuperMotionSwapChain.h"
 #include "DualFrameRelay.h"
+#include <vit/NodixVit.h>
 void InstallPlaneSubmissionHook(ID3D12Device* device);
 #include "SuperMotionFG_Dx12.h"
 #include "SuperMotionGameSR.h" // NODIX r138k

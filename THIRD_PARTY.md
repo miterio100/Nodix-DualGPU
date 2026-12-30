@@ -49,3 +49,11 @@ attribution and license come with the fork's files.
   (GPL-3.0).
 - `patches/dlssnr-nodix.patch` - NODIX's changes to four files of the DLSS NR fork (GPL-3.0).
 - Everything else outside the folders above is upstream OptiScaler (GPL-3.0) or NODIX's own (GPL-3.0).
+
+### Janblade ViT reuse (GPL-3.0)
+Source: https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/tree/05f8611ca7709f3b4093c8e01902891b3a1fae3a
+OptiScaler/vit/DlssNrVitReuse.h, DlssNrVitCopyKernel.h, DlssNrVitCopy.ptx
+and tests/nr_vit_reuse_smoke.cpp are from that revision, with formatting
+and include path adjustments. NodixVit.cpp adapts the D3D12 ViT portions
+of OptiScaler/dlssnr/DlssNrNative.cpp to receiver-only evaluation scopes.
+The PTX and generated header include the copy kernel and build instructions.

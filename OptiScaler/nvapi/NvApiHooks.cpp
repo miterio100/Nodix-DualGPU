@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "NvApiHooks.h"
+#include <vit/NodixVit.h>
 #include <NvApiDriverSettings.h>
 
 #include "State.h"
@@ -285,7 +286,7 @@ void* __stdcall NvApiHooks::hkNvAPI_QueryInterface(unsigned int InterfaceId)
 
     // LOG_DEBUG("counter: {} functionPointer: {:X}", qiCounter, (size_t)functionPointer);
 
-    return functionPointer;
+    return NodixVit::Wrap(InterfaceId, functionPointer);
 }
 
 // Requires HMODULE to make sure nvapi is loaded before calling this function

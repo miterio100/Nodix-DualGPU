@@ -878,6 +878,7 @@ static void CloseDenoiseTargets()
 
 static void ReleaseFeatures()
 {
+    NodixVit::Clear();
     auto rel = [](NVSDK_NGX_Handle *&h) {
         if (!h) return;
         __try {
@@ -1079,6 +1080,7 @@ static bool EnsureRuntime()
         g.last_fence = 0;
         spareNr.release();
         ReleaseFeatures();
+        NodixVit::Close();
         if (g.params) { NVSDK_NGX_D3D12_DestroyParameters(g.params); g.params = nullptr; }
         if (g.module) { FreeLibrary(g.module); g.module = nullptr; }
         g.init_ext = nullptr; g.create = nullptr; g.evaluate = nullptr; g.release = nullptr;
@@ -1994,6 +1996,7 @@ static void Dlss5Close()
     dlss5::spareNr.release();
     dlss5::g.logged_co_nw = dlss5::g.logged_co_nh = 0;
     dlss5::ReleaseFeatures();
+    NodixVit::Close();
     dlss5::CloseTextures();
     auto rel = [](auto *&ptr) { if (ptr) { ptr->Release(); ptr = nullptr; } };
     dlss5::editCache.clear();
@@ -2395,9 +2398,23 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         dlss5::g.params->Set("DLSSNR.MVec",ec.combined);
     }
     const bool timing = profileNr && passes <= 4 && dlss5::nrTimer.begin();
+    // All three feature handles share the same real-frame clock, never the
+    // swap-chain Present count. Missing guides and failed passes break continuity.
+    static unsigned lastVitFrame=0;
+    static bool vitReady=false;
+    const bool vit = NodixVit::Mode() && nativeMotion && depth_tex && !sr &&
+                     !small_nr && !preset && passes==3 && pingPong && !useEdit;
+    const bool vitReset = resetHistory || !vitReady || lastVitFrame+1!=g_inproc_real_count;
+    vitReady=false;
+    auto evaluatePass = [&](const NVSDK_NGX_Handle* handle, NVSDK_NGX_Result* result) {
+        if(vit) NodixVit::Begin(lfCore.cmd,handle,g_inproc_real_count,vitReset);
+        const bool ok=dlss5::EvaluateGuarded(dlss5::g.evaluate,lfCore.cmd,handle,dlss5::g.params,result);
+        if(vit) NodixVit::End(ok && !NVSDK_NGX_FAILED(*result));
+        return ok;
+    };
     NVSDK_NGX_Result status = NVSDK_NGX_Result_Fail;
     if (timing) dlss5::nrTimer.stamp(0);
-    if (!dlss5::EvaluateGuarded(dlss5::g.evaluate, lfCore.cmd, dlss5::g.feature, dlss5::g.params, &status))
+    if (!evaluatePass(dlss5::g.feature, &status))
     {
         DropCommands();
         return false;
@@ -2423,7 +2440,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             dlss5::g.params->Set("DLSSNR.LocalToneStrength", 0.0f);
             NVSDK_NGX_Result extra_res = NVSDK_NGX_Result_Fail;
             if (timing) dlss5::nrTimer.stamp(2*i+2);
-            if (!dlss5::EvaluateGuarded(dlss5::g.evaluate, lfCore.cmd, dlss5::g.extras[i], dlss5::g.params, &extra_res))
+            if (!evaluatePass(dlss5::g.extras[i], &extra_res))
             {
                 DropCommands();
                 return false;
@@ -2460,6 +2477,13 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         }
     }
 
+    vitReady=vit && acceptedPasses==passes;
+    lastVitFrame=g_inproc_real_count;
+    if (NodixVit::Mode() && g_inproc_real_count%120==0) {
+        char stats[384]{};
+        NodixVit::Report(stats,sizeof(stats));
+        Trace("[ViT] eligible=%d accepted=%u %s",int(vit),acceptedPasses,stats);
+    }
     if (profileNr)
     {
         static unsigned loggedFrames=0, partialFrames=0, submittedPasses=0;
