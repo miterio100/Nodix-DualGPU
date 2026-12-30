@@ -513,3 +513,26 @@ Measure stalls across the entire run including warmup, and compare 10-second
 windows with the same scene. Keep output and real counts, latency, gate time,
 replaced, expired and noReal separate. Persistent may move a wait to retirement;
 Guard can move it to the producer. Telemetry itself has CPU cost.
+
+## DXGI and cadence experiments
+
+Use Test-DualGPU.ps1 -Executable <path> -QueueDisplay Base -Preview.
+Remove -Preview to launch. Every QueueDisplay profile selects Split, TwoPairs,
+QueuePresent, FIFO, ViT Reuse, Receiver COPY, model A and 3 passes at 100%.
+Run Base, Waitable, Credit, Expiry, Recovery, Diagnostics and All separately.
+Use an array such as Credit,Recovery to isolate a subset.
+
+| Profile | NODIX_QP_ suffix | Behavior |
+| --- | --- | --- |
+| Waitable | WAITABLE | Request a waitable DXGI surface, set latency 1 and check credit at presentation. |
+| Credit | CREDIT | Request the same surface and check before writing the backbuffer. Alone uses latency 2. With Waitable uses latency 1. |
+| Expiry | ADAPTIVE_EXPIRY | Allow up to 4 ms extra for a slightly late synthetic with one ready successor and queue space. |
+| Recovery | RECOVERY | Recover from a delayed output by shortening the next gaps gradually. Reset across long gaps. |
+| Diagnostics | DIAGNOSTICS | Add queue markers, timed buffer acquisition and Present, and log synthetic expiration. |
+
+Check [QP-display] for the actual latency HRESULT and handle=1. A creation
+failure retries the ordinary swapchain. A skipped synthetic keeps its credit
+until Present. On a long wait compare probeDone with prior and dependency.
+Below prior, earlier work is outstanding. Between the marks the producer
+dependency has not retired. At or above dependency, check the draw completion
+and Present calls. Diagnostic signals add work, so measure separately.

@@ -31,3 +31,14 @@ foreach ($case in @("Base","All","Persistent,Guard") + @($stability.Keys)) {
     foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "$case mismatch $key"}}
     Write-Host "QueueStability $case OK"
 }
+
+$display=@{Waitable="WAITABLE";Credit="CREDIT";Expiry="ADAPTIVE_EXPIRY";Recovery="RECOVERY";Diagnostics="DIAGNOSTICS"}
+foreach($key in $stability.Keys){$expected["NODIX_QP_$($stability[$key])"]=[string][int]($key -eq "TwoPairs")}
+foreach ($case in @("Base","All","Credit,Recovery") + @($display.Keys)) {
+    $selection=$case.Split(',')
+    $flags=@{}
+    & "$PSScriptRoot/../Test-DualGPU.ps1" -Executable "$PSHOME/pwsh.exe" -QueueDisplay $selection -Preview | ForEach-Object { $flags[$_.Name]=$_.Value }
+    foreach($key in $display.Keys){$expected["NODIX_QP_$($display[$key])"]=[string][int]($case -eq "All" -or $selection -contains $key)}
+    foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "$case mismatch $key"}}
+    Write-Host "QueueDisplay $case OK"
+}

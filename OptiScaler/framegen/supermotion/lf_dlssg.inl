@@ -95,6 +95,22 @@ static void FramesLine(const char *pixel_format, ...)
 #include "lf_fg_scale.inl"
 #include "lf_fg_pace.inl"
 static HANDLE g_fg_waitable = nullptr;
+static HANDLE g_fg_borrowed = nullptr; // owned by SuperMotionSwapChain
+struct QpDisplayOptions {
+    bool waitable, credit, expiry, recovery, diagnostics;
+};
+static const QpDisplayOptions& QpDisplay() {
+    static const auto options = [] {
+        if (!DualFrameRelay::enabled("NODIX_FG_QUEUE_PRESENT")) return QpDisplayOptions{};
+        return QpDisplayOptions{
+            DualFrameRelay::enabled("NODIX_QP_WAITABLE"),
+            DualFrameRelay::enabled("NODIX_QP_CREDIT"),
+            DualFrameRelay::enabled("NODIX_QP_ADAPTIVE_EXPIRY"),
+            DualFrameRelay::enabled("NODIX_QP_RECOVERY"),
+            DualFrameRelay::enabled("NODIX_QP_DIAGNOSTICS")};
+    }();
+    return options;
+}
 static UINT64 g_fg_present_fence = 0;
 // Experimental desktop DLSS-G. Capture has no engine depth: use a flat plane
 // and the estimated motion field. Keep this opt-in; UI/occlusions can distort.
@@ -666,7 +682,7 @@ static bool FgDecisionAllows(FgSlot &slot)
     {
         const double started = LatencyNow();
         const bool ready = FgAwaitPatient(lfCore.timeline, required);
-        if (FgStallOptions().telemetry && (!ready || LatencyNow()-started >= .032))
+        if ((FgStallOptions().telemetry || QpDisplay().diagnostics) && (!ready || LatencyNow()-started >= .032))
             Trace("[QP-fence] stage=decision pair=%llu required=%llu computeDone=%llu elapsedMs=%.3f",
                   slot.sequence, required, lfCore.timeline->GetCompletedValue(), (LatencyNow()-started)*1000.);
         if (!ready) return false;
@@ -836,7 +852,7 @@ static void StopFgPresentation()
             sc2->Release();
         }
     }
-    if (g_fg_waitable && g_fg_waitable != lfShow.quick_waitable) CloseHandle(g_fg_waitable);
+    if (g_fg_waitable && g_fg_waitable != lfShow.quick_waitable && g_fg_waitable != g_fg_borrowed) CloseHandle(g_fg_waitable);
     g_fg_waitable = nullptr;
     for (auto &slot : g_fg.slots)
     {
@@ -1295,11 +1311,20 @@ static void FgPresenter()
     // Exactly one consumer and one wait per Present, including the first.
     // An extra startup wait consumes a permit without submitting a frame.
     // Bound waits so a hidden/stalled output cannot freeze capture or shutdown.
+    const auto& displayOpts = QpDisplay();
+    Trace("[QP-display] waitable=%d credit=%d expiry=%d recovery=%d diagnostics=%d",
+          displayOpts.waitable,displayOpts.credit,displayOpts.expiry,displayOpts.recovery,displayOpts.diagnostics);
+    double lastOutput = 0.;
+    bool creditChecked = false;
     auto waitForPresent = [&] {
-        if (!g_fg_waitable) return;
+        if (!g_fg_waitable || creditChecked) return;
+        creditChecked = true; // keep through a skipped synthetic until actual Present
+        const double start = displayOpts.diagnostics ? LatencyNow() : 0.;
         const DWORD most = static_cast<DWORD>(std::clamp(1500.0 / std::max(ShownRefresh(), 24.0), 4.0, 63.0));
-        if (WaitForSingleObject(g_fg_waitable, most) != WAIT_OBJECT_0)
-            Trace("[dlssg] waitable timeout after %lu ms; attempting present", most);
+        const DWORD status = WaitForSingleObject(g_fg_waitable, most);
+        if (status != WAIT_OBJECT_0 || (displayOpts.diagnostics && LatencyNow()-start > .002))
+            Trace("[QP-display] credit pair=%llu result=%lu budgetMs=%lu waitMs=%.3f",
+                  trace_sequence,status,most,displayOpts.diagnostics ? (LatencyNow()-start)*1000. : -1.);
     };
     // A frame goes to the screen in two steps (round 28): drawn into the back
     // buffer as soon as the one before it has been presented, and presented
@@ -1333,10 +1358,23 @@ static void FgPresenter()
     const auto& stability = FgStallOptions();
     Trace("[QP] persistent=%d twoPairs=%d asyncShow=%d guard=%d telemetry=%d",
           stability.persistent, stability.twoPairs, stability.asyncShow, stability.guard, stability.telemetry);
+    // Independent markers on the display queue isolate the previous
+    // Present, the compute dependency and the backbuffer drawing.
+    winrt::com_ptr<ID3D12Fence> probe;
+    if (displayOpts.diagnostics && FAILED(lfCore.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(probe.put()))))
+        Trace("[QP-display] probe unavailable");
+    const bool tracking = stability.telemetry || displayOpts.diagnostics;
+    auto probeMark = [&](UINT64 mark) {
+        if (probe && FAILED(lfCore.show_queue->Signal(probe.get(), mark)))
+            Trace("[QP-display] signal failed mark=%llu", mark);
+    };
     bool quick = false;
     // Sample both timelines while the wait is live. A completed compute
     // mark with an outstanding show mark narrows the delay to presentation.
     auto checkpoint = [&](const char* stage, UINT64 pair, UINT64 compute, UINT64 target, double start) {
+        if (displayOpts.diagnostics)
+            Trace("[QP-display] stage=%s pair=%llu prior=%llu dependency=%llu probeDone=%llu",
+                  stage,pair,target*2-1,target*2,probe ? probe->GetCompletedValue() : 0ULL);
         Trace("[QP-fence] stage=%s pair=%llu allocator=%u compute=%llu computeDone=%llu show=%llu showDone=%llu elapsedMs=%.3f",
               stage, pair, alloc_at, compute, lfCore.timeline ? lfCore.timeline->GetCompletedValue() : 0ULL,
               target, fence->GetCompletedValue(), (LatencyNow()-start)*1000.);
@@ -1345,8 +1383,8 @@ static void FgPresenter()
     // wait. Exactly one registration per mark; never recycle after timeout.
     auto observeShow = [&](const char* stage, UINT64 target, UINT64 pair, UINT64 compute, double start) {
         if (FAILED(fence->SetEventOnCompletion(target, event))) return false;
-        DWORD status = WaitForSingleObject(event, stability.telemetry ? 32 : 10000);
-        if (stability.telemetry && status == WAIT_TIMEOUT) {
+        DWORD status = WaitForSingleObject(event, tracking ? 32 : 10000);
+        if (tracking && status == WAIT_TIMEOUT) {
             checkpoint(stage, pair, compute, target, start);
             const double left = 10000. - (LatencyNow()-start)*1000.;
             status = WaitForSingleObject(event, static_cast<DWORD>(std::clamp(left, 0., 9968.)));
@@ -1355,7 +1393,7 @@ static void FgPresenter()
         return status == WAIT_OBJECT_0 && completed != UINT64_MAX && completed >= target;
     };
     auto waitShow = [&](const char* stage, UINT64 target, UINT64 pair, UINT64 compute) {
-        if (!stability.telemetry || g_fg.failed) return FgAwaitPatient(fence.get(), target);
+        if (!tracking || g_fg.failed) return FgAwaitPatient(fence.get(), target);
         const double start = LatencyNow();
         const bool ok = observeShow(stage, target, pair, compute, start);
         if (!ok || LatencyNow()-start >= .002) checkpoint(stage, pair, compute, target, start);
@@ -1374,11 +1412,13 @@ static void FgPresenter()
         const HRESULT closed = list->Close();
         if (FAILED(closed)) { Trace("[dlssg] a drawing's list did not close (0x%08X)", (unsigned)closed); return false; }
         ID3D12CommandList *commands[] = {list.get()};
+        if (probe) probeMark(2*value+1);
         if (after_mark && lfCore.show_queue != lfCore.direct_queue && FAILED(lfCore.show_queue->Wait(lfCore.timeline, after_mark))) {
             Trace("[stage] show Wait failed mark=%llu",after_mark);
             return false;
         }
         XeAfter(lfCore.show_queue, after_taken);
+        if (probe) probeMark(2*value+2);
         lfCore.show_queue->ExecuteCommandLists(1, commands);
         ++g_pieces[1];
         if (FAILED(lfCore.show_queue->Signal(fence.get(), ++value))) return false;
@@ -1467,13 +1507,22 @@ static void FgPresenter()
         if (FAILED(made)) { Trace("[dlssg] no picture to draw a frame ahead into (0x%08X)", (unsigned)made); own = nullptr; }
         return own.get();
     };
+    auto acquireBuffer = [&](ID3D12Resource** out) {
+        const double start = displayOpts.diagnostics ? LatencyNow() : 0.;
+        const HRESULT hr = ShowBackBuffer(__uuidof(ID3D12Resource), reinterpret_cast<void**>(out));
+        if (displayOpts.diagnostics && (FAILED(hr) || LatencyNow()-start > .002))
+            Trace("[QP-display] buffer pair=%llu hr=%08X elapsedMs=%.3f",trace_sequence,
+                  unsigned(hr),(LatencyNow()-start)*1000.);
+        return hr;
+    };
     ID3D12Resource *drawn_into = nullptr;   // the last draw's own picture; null: the back buffer itself
     // ahead: drawn ahead of the frame shown next - into a picture of the presenter's own (aheadPicture), not the back
     // buffer; wait: for the card to be through with it before going on.
     auto draw = [&](ID3D12Resource *source, bool synthetic, float phase, float made_phase, bool raw, unsigned ahead, bool wait) {
         winrt::com_ptr<ID3D12Resource> bb;
         drawn_into = nullptr;
-        if (FAILED(ShowBackBuffer(IID_PPV_ARGS(bb.put())))) return false;
+        if (displayOpts.credit && ahead == 0) waitForPresent();
+        if (FAILED(acquireBuffer(bb.put()))) return false;
         if (ahead > 0)
         {
             ID3D12Resource *own = aheadPicture(bb.get());
@@ -1616,8 +1665,9 @@ static void FgPresenter()
     };
     // Round 85: a picture drawn ahead (aheadPicture) onto the back buffer, not waited for - the Present goes behind it.
     auto copyOnto = [&](ID3D12Resource *picture) {
+        if (displayOpts.credit) waitForPresent();
         winrt::com_ptr<ID3D12Resource> bb;
-        if (FAILED(ShowBackBuffer(IID_PPV_ARGS(bb.put()))) || !take()) return false;
+        if (FAILED(acquireBuffer(bb.put())) || !take()) return false;
         D3D12_RESOURCE_BARRIER in[2] = { Barrier(bb.get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
                                          Barrier(picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE) };
         list->ResourceBarrier(2, in);
@@ -1682,7 +1732,13 @@ static void FgPresenter()
         wave_seen.clear();
     };
     auto flip = [&](bool synthetic, double source_time) {
+        if (displayOpts.waitable || displayOpts.credit) waitForPresent();
+        const double flipStart = displayOpts.diagnostics ? LatencyNow() : 0.;
         const HRESULT pr = ShowPresentNow(synthetic ? 0.0 : source_time);
+        creditChecked = false;
+        if (displayOpts.diagnostics && (LatencyNow()-flipStart > .003 || pr != S_OK))
+            Trace("[QP-display] Present pair=%llu synthetic=%d hr=%08X elapsedMs=%.3f show=%llu done=%llu",
+                  trace_sequence,int(synthetic),unsigned(pr),(LatencyNow()-flipStart)*1000.,value,fence->GetCompletedValue());
         if (pr == DXGI_STATUS_MODE_CHANGED || pr == DXGI_STATUS_MODE_CHANGE_IN_PROGRESS)
         {
             // The mode changed under us. The present did not happen; treat
@@ -1702,6 +1758,7 @@ static void FgPresenter()
         }
         if (FAILED(pr)) { Trace("[dlssg] the Present was refused (0x%08X)", (unsigned)pr); return false; }
         ShowRevealOnce();
+        if (displayOpts.recovery) lastOutput = LatencyNow();
         ++shown;
         if (synthetic) ++generated;
         if (g_frames_file)
@@ -1954,7 +2011,7 @@ static void FgPresenter()
         // real frame at once; the next pair was shown at the delay again, so that frame stood the delay longer than
         // any other: 57 - 63 ms on the screen after a pause, measured with every generator. The delay is the pipe's,
         // not the picture's: it is kept, and such a real frame is shown at its moment + the delay like any other.
-        if (stability.telemetry && (!queuedPair || chosen->sequence % 120 == 0))
+        if (tracking && (!queuedPair || chosen->sequence % 120 == 0))
             Trace("[QP-fence] select pair=%llu held=%u queued=%d quick=%d asyncFG=%d realOnly=%d decision=%llu image=%llu",
                   chosen->sequence, unsigned(held_pairs.size()), int(queuedPair), int(quick),
                   int(chosen->asyncDecision), int(realOnly), chosen->decisionMark, chosen->mark);
@@ -2145,14 +2202,21 @@ static void FgPresenter()
                     // Snapshot successor marks under the same lock as publication.
                     // Never wait for the GPU while holding the slot mutex.
                     const UINT64 completed = lfCore.timeline->GetCompletedValue();
-                    bool newerReady = false;
+                    unsigned successors = 0, readyCount = 0;
                     if (completed != UINT64_MAX) {
                         std::lock_guard<std::mutex> lock(g_fg.mutex);
-                        for (const auto& slot : g_fg.slots)
-                            if (slot.state == 2 && slot.sequence > chosen->sequence &&
-                                slot.mark && slot.mark <= completed) { newerReady = true; break; }
+                        for (const auto& slot : g_fg.slots) {
+                            if (slot.state != 2 || slot.sequence <= chosen->sequence) continue;
+                            ++successors;
+                            if (slot.mark && slot.mark <= completed) ++readyCount;
+                        }
                     }
-                    expired = NodixQueuePace::Stale(observed, due, span, newerReady);
+                    const double grace = displayOpts.expiry ?
+                        NodixQueuePace::Grace(step, successors, readyCount, unsigned(held_pairs.size())) : 0.;
+                    expired = NodixQueuePace::Stale(observed, due + grace, span, readyCount != 0);
+                    if (displayOpts.diagnostics || (grace > 0. && !expired))
+                        Trace("[QP-display] late pair=%llu overdueMs=%.3f waiting=%u ready=%u graceMs=%.3f expired=%d",
+                              chosen->sequence,(observed-due-span)*1000.,successors,readyCount,grace*1000.,int(expired));
                 }
             }
             if (checkEarly && scheduled && !expired && FgLatency().margin)
@@ -2190,8 +2254,15 @@ static void FgPresenter()
                     else if (late_by > 0.0005 && late_by < span) { slip = late_by; slip_from = phase_now; }
                 }
                 const double nominal = moment + pace.delay - pace.call + slipped(phase_now) - advance;
-                const double when = queuedTiming && !synthetic ?
+                double when = queuedTiming && !synthetic ?
                     NodixQueuePace::RealDue(nominal, syntheticSent, step) : nominal;
+                if (queuedTiming && displayOpts.recovery) {
+                    const double now = LatencyNow();
+                    if (now > nominal || nominal < lastOutput + step*.85) {
+                        const double recovered = NodixQueuePace::Recover(nominal,lastOutput,now,step);
+                        when = synthetic ? recovered : NodixQueuePace::RealDue(recovered,syntheticSent,step);
+                    }
+                }
                 const double ahead = when - LatencyNow();
                 if (ahead > 0.25)
                 {
@@ -2264,6 +2335,8 @@ static void FgPresenter()
         };
         std::vector<Planned> plan;
         plan.reserve(8);
+        if (displayOpts.diagnostics && (irregular || realOnly))
+            Trace("[QP-display] skipped pair=%llu irregular=%d realOnly=%d spanMs=%.3f",chosen->sequence,int(irregular),int(realOnly),span*1000.);
         if (irregular) { pace.skipped += chosen->count; odd_frames += chosen->count; }
         else if (realOnly) { ++pace.skipped; ++late_frames; }
         // Adaptive MFG: each beat at its own moment - a frame in between made for it, or a real frame near it.
@@ -2708,10 +2781,15 @@ static bool EnsureFg(Pipeline &v, DXGI_FORMAT format)
                 __uuidof(IDXGISwapChain2), reinterpret_cast<void **>(&sc2)))
             && sc2 != nullptr)
         {
-            sc2->SetMaximumFrameLatency(1);
-            g_fg_waitable = lfShow.quick_waitable ? lfShow.quick_waitable : sc2->GetFrameLatencyWaitableObject();
+            const UINT limit = QpDisplay().credit && !QpDisplay().waitable ? 2u : 1u;
+            const HRESULT set = sc2->SetMaximumFrameLatency(limit);
+            if (SUCCEEDED(set)) {
+                g_fg_waitable = g_fg_borrowed ? g_fg_borrowed :
+                    (lfShow.quick_waitable ? lfShow.quick_waitable : sc2->GetFrameLatencyWaitableObject());
+            }
             sc2->Release();
-            Trace("[dlssg] the presenter is paced by the compositor (latency 1)");
+            Trace("[QP-display] latency=%u hr=%08X handle=%d early=%d",limit,
+                  unsigned(set), int(g_fg_waitable != nullptr), int(QpDisplay().credit));
         }
     }
     g_fg.captured = 0;

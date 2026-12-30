@@ -25,6 +25,13 @@ int main() {
     assert(CanQueue(1,true) && !CanQueue(2,true));
     assert(Pressure(1,3) && Pressure(3,1) && Pressure(0,0));
     assert(!Pressure(2,2));
+    assert(close(Grace(step,2,1,0),.004));
+    assert(Grace(step,3,1,0)==0. && Grace(step,2,2,0)==0. && Grace(step,1,1,2)==0.);
+    assert(!Stale(1.+span+.002,1.+Grace(step,1,1,0),span,true));
+    assert(Stale(1.+span+.005,1.+Grace(step,1,1,0),span,true));
+    assert(close(Recover(1.+step,1.,1.,step),1.+step));
+    assert(close(Recover(1.,1.,1.,step),1.+step*.55));
+    assert(close(Recover(1.,1.,1.1,step),1.));
     Margin margin;
     for(int i=0;i<100;++i) {
         const double a=margin.update(0.,step);

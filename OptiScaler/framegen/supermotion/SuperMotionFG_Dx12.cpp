@@ -501,7 +501,20 @@ bool SuperMotionFG_Dx12::CreateSwapchain1Internal(IDXGIFactory* factory, ID3D12C
         (desc->Flags & ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
     IDXGISwapChain1* real = nullptr;
+    auto flagOn = [](const char* key) {
+        char v[4]{};
+        return GetEnvironmentVariableA(key,v,sizeof(v)) == 1 && v[0] == '1';
+    };
+    // Credit also needs a waitable surface, but can use a two-frame limit.
+    const bool requestWait = secondary.Get() && flagOn("NODIX_FG_QUEUE_PRESENT") &&
+        (flagOn("NODIX_QP_WAITABLE") || flagOn("NODIX_QP_CREDIT"));
+    if (requestWait) realDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     HRESULT hr = factory2->CreateSwapChainForHwnd(_presentQueue, hwnd, &realDesc, pFullscreenDesc, nullptr, &real);
+    if (requestWait && (FAILED(hr) || !real)) {
+        LOG_WARN("[DualGPU] waitable creation failed {:08X}, retrying ordinary swapchain", (UINT)hr);
+        realDesc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        hr = factory2->CreateSwapChainForHwnd(_presentQueue, hwnd, &realDesc, pFullscreenDesc, nullptr, &real);
+    }
     if (FAILED(hr) || real == nullptr)
     {
         realDesc.Flags = desc->Flags & ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;

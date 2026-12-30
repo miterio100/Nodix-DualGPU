@@ -4,6 +4,22 @@
 
 // Fixed 2x only. All clock values are seconds on the presenter's clock.
 namespace NodixQueuePace {
+// Extra time is only for a single ready successor with spare queue space.
+inline double Grace(double step, unsigned waiting, unsigned ready, unsigned held) {
+    if (step <= 0. || waiting > 2 || ready != 1 || held >= 2) return 0.;
+    return std::min(.004, step * .30);
+}
+
+// Shorten spacing only while late. Never accumulate the previous pair's
+// delay or send a burst of overdue phases back-to-back.
+inline double Recover(double nominal, double previous, double now, double step) {
+    if (step <= 0. || previous <= 0. || now < previous ||
+        now - previous >= 4.*step || nominal >= previous + step) return nominal;
+    const double debt = previous + step - nominal;
+    const double gap = step - std::min(step * .45, debt * .60);
+    return std::max(nominal, previous + gap);
+}
+
 inline bool CanQueue(unsigned held, bool twoPairs) {
     return held < (twoPairs ? 2u : 1u);
 }

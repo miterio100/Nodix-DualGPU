@@ -29,10 +29,17 @@ param(
     [string[]]$QueueLatency,
     [ValidateSet("Base","Persistent","TwoPairs","AsyncShow","Guard","Telemetry","All")]
     [string[]]$QueueStability,
+    [ValidateSet("Base","Waitable","Credit","Expiry","Recovery","Diagnostics","All")]
+    [string[]]$QueueDisplay,
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if ($QueueDisplay) {
+    if ($QueueStability -and ($QueueStability.Count -ne 1 -or $QueueStability[0] -ne "TwoPairs")) { throw "QueueDisplay requires TwoPairs alone." }
+    if ($QueueDisplay.Count -gt 1 -and ($QueueDisplay -contains "Base" -or $QueueDisplay -contains "All")) { throw "Use Base or All alone." }
+    $QueueStability=@("TwoPairs")
+}
 if ($QueueStability) {
     if ($QueueLatency -and ($QueueLatency.Count -ne 1 -or $QueueLatency[0] -ne "Split")) { throw "QueueStability requires Split alone." }
     if ($QueueStability.Count -gt 1 -and ($QueueStability -contains "Base" -or $QueueStability -contains "All")) { throw "Use Base or All alone." }
@@ -209,6 +216,12 @@ if ($QueueStability) {
     $stabilityFlags=@{Persistent="PERSISTENT";TwoPairs="TWO_PAIRS";AsyncShow="ASYNC_SHOW";Guard="GUARD";Telemetry="TELEMETRY"}
     foreach ($key in $stabilityFlags.Keys) {
         $start.EnvironmentVariables["NODIX_QP_$($stabilityFlags[$key])"] = if ($QueueStability -contains "All" -or $QueueStability -contains $key) { "1" } else { "0" }
+    }
+}
+if ($QueueDisplay) {
+    $displayFlags=@{Waitable="WAITABLE";Credit="CREDIT";Expiry="ADAPTIVE_EXPIRY";Recovery="RECOVERY";Diagnostics="DIAGNOSTICS"}
+    foreach ($key in $displayFlags.Keys) {
+        $start.EnvironmentVariables["NODIX_QP_$($displayFlags[$key])"] = if ($QueueDisplay -contains "All" -or $QueueDisplay -contains $key) { "1" } else { "0" }
     }
 }
 if ($Preview) {

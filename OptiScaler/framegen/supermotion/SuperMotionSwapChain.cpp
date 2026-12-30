@@ -4048,6 +4048,7 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
 
     // Bind lfShow to our real swapchain (_real3)
     lfShow.chain = _real3;
+    g_fg_borrowed = _realWaitable;
     lfShow.hwnd = _hwnd;
     lfShow.thread = nullptr;
     lfShow.thread_id = 0;
@@ -4221,6 +4222,7 @@ void SuperMotionSwapChain::ShutdownSuperMotionEngine()
         lfCore.timeline_event = nullptr;
     }
 
+    g_fg_borrowed = nullptr;
     lfShow.chain = nullptr;
     lfCore.device = nullptr;
     lfCore.direct_queue = nullptr;
