@@ -1,7 +1,7 @@
 #include <pch.h>
 #include "SuperMotionSwapChain.h"
 #include "DualFrameRelay.h"
-#include "../../resource_tracking/ResTrack_dx12.h"
+void InstallPlaneSubmissionHook(ID3D12Device* device);
 #include "SuperMotionFG_Dx12.h"
 #include "SuperMotionGameSR.h" // NODIX r138k
 #include <Config.h>
@@ -3751,7 +3751,7 @@ SuperMotionSwapChain::SuperMotionSwapChain(IDXGISwapChain1* real, ID3D12Device* 
         }
     }
     if (_relay && _relay->attachPlanes(_gameQueue))
-        ResTrack_Dx12::HookLateNrQueue(_device);
+        InstallPlaneSubmissionHook(_device);
     _real->QueryInterface(IID_PPV_ARGS(&_real3));
 
     if (_width == 0 || _height == 0)

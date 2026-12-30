@@ -2974,3 +2974,8 @@ void ResTrack_Dx12::ClearPossibleHudless()
         }
     }
 }
+
+void InstallPlaneSubmissionHook(ID3D12Device* device)
+{
+    ResTrack_Dx12::HookLateNrQueue(device);
+}
