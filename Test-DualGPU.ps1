@@ -27,10 +27,17 @@ param(
     [string[]]$FgSync,
     [ValidateSet("Base","Depth","Watch","Split","Admission","Margin","All")]
     [string[]]$QueueLatency,
+    [ValidateSet("Base","Persistent","TwoPairs","AsyncShow","Guard","Telemetry","All")]
+    [string[]]$QueueStability,
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if ($QueueStability) {
+    if ($QueueLatency -and ($QueueLatency.Count -ne 1 -or $QueueLatency[0] -ne "Split")) { throw "QueueStability requires Split alone." }
+    if ($QueueStability.Count -gt 1 -and ($QueueStability -contains "Base" -or $QueueStability -contains "All")) { throw "Use Base or All alone." }
+    $QueueLatency=@("Split")
+}
 if ($QueueLatency) {
     if ($FgSync -and ($FgSync.Count -ne 1 -or $FgSync[0] -ne "QueuePresent")) { throw "QueueLatency requires QueuePresent alone." }
     if ($QueueLatency.Count -gt 1 -and ($QueueLatency -contains "Base" -or $QueueLatency -contains "All")) { throw "Use Base or All alone." }
@@ -196,6 +203,12 @@ if ($QueueLatency) {
     $start.EnvironmentVariables["NODIX_NR_FULL_SCALE"]="1"
     foreach ($key in "Depth","Watch","Split","Admission","Margin") {
         $start.EnvironmentVariables["NODIX_QP_$($key.ToUpperInvariant())"] = if ($QueueLatency -contains "All" -or $QueueLatency -contains $key) { "1" } else { "0" }
+    }
+}
+if ($QueueStability) {
+    $stabilityFlags=@{Persistent="PERSISTENT";TwoPairs="TWO_PAIRS";AsyncShow="ASYNC_SHOW";Guard="GUARD";Telemetry="TELEMETRY"}
+    foreach ($key in $stabilityFlags.Keys) {
+        $start.EnvironmentVariables["NODIX_QP_$($stabilityFlags[$key])"] = if ($QueueStability -contains "All" -or $QueueStability -contains $key) { "1" } else { "0" }
     }
 }
 if ($Preview) {

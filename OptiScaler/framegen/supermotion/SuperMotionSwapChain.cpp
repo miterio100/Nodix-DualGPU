@@ -4468,9 +4468,11 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         static const bool collectReady = DualFrameRelay::enabled("NODIX_FG_COLLECT_READY");
         static const bool preflight = DualFrameRelay::enabled("NODIX_FG_REAL_PREFLIGHT");
         // Share one deadline with the pair gate rather than stacking timeouts.
-        const auto deadline = preflight ? std::chrono::steady_clock::now() + std::chrono::milliseconds(32)
+        const bool guardCapacity = FgStallOptions().guard;
+        const auto deadline = (preflight || guardCapacity) ? std::chrono::steady_clock::now() + std::chrono::milliseconds(32)
                                         : std::chrono::steady_clock::time_point{};
         FgLimitPendingPairs();
+        if (guardCapacity) FgGuardCapacity(deadline);
         if ((collectReady || preflight) && g_fg.thread.joinable() && !g_fg.stop && !g_fg.failed)
         {
             static unsigned samples = 0, retired = 0, blocked = 0, exhausted = 0;

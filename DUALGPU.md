@@ -489,3 +489,27 @@ imagePending and decisionMs per 120 accepted interpolations against
 real/generated counts, denials, overruns, gate and return waits, and
 source-to-present latency. A shorter decision wait alone can hide a
 longer producer stall. The image fence still guards the presentation draw.
+
+## QueuePresent stability profiles
+
+Use Test-DualGPU.ps1 -Executable <path> -QueueStability Base -Preview.
+Remove -Preview to launch. QueueStability pins QueueLatency Split with
+QueuePresent, FIFO, ViT Reuse, Receiver COPY and model A at 3 passes/100%.
+The default DLL behavior still leaves the experiments off. Run Base,
+Persistent, TwoPairs, AsyncShow, Guard, Telemetry and All separately.
+PowerShell arrays such as Persistent,TwoPairs also work.
+
+| Profile | Environment variable | Behavior |
+| --- | --- | --- |
+| Persistent | NODIX_QP_PERSISTENT | At the pending limit retire the oldest show fence before selecting the next pair, keeping eligible 2x work queued. |
+| TwoPairs | NODIX_QP_TWO_PAIRS | Permit a second outstanding pair on the same DXGI queue. Hold both slots through their individual show marks. |
+| AsyncShow | NODIX_QP_ASYNC_SHOW | Queue the final real draw on eligible fallback pairs, retain the inputs and recheck outstanding work during idle waits. |
+| Guard | NODIX_QP_GUARD | Before transfer, wait when only one real or slot remains. Share a 32 ms deadline with the normal producer gate. |
+| Telemetry | NODIX_QP_TELEMETRY | Trace pair selection, slow decisions, allocator reuse, draw and retirement waits. Sample both timelines after 32 ms of show wait. |
+
+For [QP-fence] rows compare computeDone with compute and showDone with show.
+A delayed CPU event with both marks complete differs from incomplete GPU work.
+Measure stalls across the entire run including warmup, and compare 10-second
+windows with the same scene. Keep output and real counts, latency, gate time,
+replaced, expired and noReal separate. Persistent may move a wait to retirement;
+Guard can move it to the producer. Telemetry itself has CPU cost.

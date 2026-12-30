@@ -20,3 +20,14 @@ foreach ($case in @("Base","All","Watch,Split") + $names) {
     foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "$case mismatch $key"}}
     Write-Host "QueueLatency $case OK"
 }
+
+$stability=@{Persistent="PERSISTENT";TwoPairs="TWO_PAIRS";AsyncShow="ASYNC_SHOW";Guard="GUARD";Telemetry="TELEMETRY"}
+foreach($key in $names){$expected["NODIX_QP_$($key.ToUpperInvariant())"]=[string][int]($key -eq "Split")}
+foreach ($case in @("Base","All","Persistent,Guard") + @($stability.Keys)) {
+    $selection=$case.Split(',')
+    $flags=@{}
+    & "$PSScriptRoot/../Test-DualGPU.ps1" -Executable "$PSHOME/pwsh.exe" -QueueStability $selection -Preview | ForEach-Object { $flags[$_.Name]=$_.Value }
+    foreach($key in $stability.Keys){$expected["NODIX_QP_$($stability[$key])"]=[string][int]($case -eq "All" -or $selection -contains $key)}
+    foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "$case mismatch $key"}}
+    Write-Host "QueueStability $case OK"
+}

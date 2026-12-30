@@ -21,6 +21,10 @@ int main() {
     assert(GateSeconds(1,1.,span)==0.);
     assert(close(GateSeconds(2,0.,span),.002));
     assert(close(GateSeconds(3,.2,span),.016));
+    assert(CanQueue(0,false) && !CanQueue(1,false));
+    assert(CanQueue(1,true) && !CanQueue(2,true));
+    assert(Pressure(1,3) && Pressure(3,1) && Pressure(0,0));
+    assert(!Pressure(2,2));
     Margin margin;
     for(int i=0;i<100;++i) {
         const double a=margin.update(0.,step);

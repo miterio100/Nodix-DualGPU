@@ -4,6 +4,13 @@
 
 // Fixed 2x only. All clock values are seconds on the presenter's clock.
 namespace NodixQueuePace {
+inline bool CanQueue(unsigned held, bool twoPairs) {
+    return held < (twoPairs ? 2u : 1u);
+}
+inline bool Pressure(unsigned freeReal, unsigned freeSlots) {
+    return freeReal <= 1 || freeSlots <= 1;
+}
+
 // Count unfinished compute marks, not displayed slots still held by DXGI.
 inline double GateSeconds(unsigned pending, double age, double period)
 {

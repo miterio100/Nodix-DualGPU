@@ -154,6 +154,21 @@ static const FgLatencyOptions& FgLatency()
     }();
     return flags;
 }
+struct FgStability {
+    bool persistent, twoPairs, asyncShow, guard, telemetry;
+};
+static const FgStability& FgStallOptions() {
+    static const auto opts = [] {
+        if (!DualFrameRelay::enabled("NODIX_FG_QUEUE_PRESENT")) return FgStability{};
+        return FgStability{
+            DualFrameRelay::enabled("NODIX_QP_PERSISTENT"),
+            DualFrameRelay::enabled("NODIX_QP_TWO_PAIRS"),
+            DualFrameRelay::enabled("NODIX_QP_ASYNC_SHOW"),
+            DualFrameRelay::enabled("NODIX_QP_GUARD"),
+            DualFrameRelay::enabled("NODIX_QP_TELEMETRY")};
+    }();
+    return opts;
+}
 struct FgSlot {
     std::shared_ptr<FgReal> real, before;
     winrt::com_ptr<ID3D12Resource> interpolated[kFgMost];
@@ -650,7 +665,11 @@ static bool FgDecisionAllows(FgSlot &slot)
     if (done < required)
     {
         const double started = LatencyNow();
-        if (!FgAwaitPatient(lfCore.timeline, required)) return false;
+        const bool ready = FgAwaitPatient(lfCore.timeline, required);
+        if (FgStallOptions().telemetry && (!ready || LatencyNow()-started >= .032))
+            Trace("[QP-fence] stage=decision pair=%llu required=%llu computeDone=%llu elapsedMs=%.3f",
+                  slot.sequence, required, lfCore.timeline->GetCompletedValue(), (LatencyNow()-started)*1000.);
+        if (!ready) return false;
         const double waited = (LatencyNow() - started) * 1000.0;
         static ULONGLONG lastReport = 0;
         const ULONGLONG tick = GetTickCount64();
@@ -874,6 +893,33 @@ static void FgStopIfFailed()
 // Throttle the producer before transfer, never between NR and FG. The
 // presenter can release slots while we wait. A timeout permits using the
 // reserve instead of stalling indefinitely on a slow or paused presenter.
+// Only the producer acquires new reals. Recheck both pools under the slot
+// lock; share the normal gate's elapsed time and never reclaim a busy slot.
+static void FgGuardCapacity(std::chrono::steady_clock::time_point deadline) {
+    if (!g_fg.thread.joinable() || g_fg.stop || g_fg.failed) return;
+    std::unique_lock<std::mutex> lock(g_fg.mutex);
+    auto room = [] {
+        if (g_fg.stop || g_fg.failed) return true;
+        unsigned freeReal = 0, freeSlots = 0;
+        for (const auto& r : g_fg.reals) {
+            if (!r) return true;
+            if (r.use_count() == 1) ++freeReal;
+        }
+        for (const auto& s : g_fg.slots) if (!s.state) ++freeSlots;
+        return !NodixQueuePace::Pressure(freeReal, freeSlots);
+    };
+    if (room()) return;
+    const double start = LatencyNow();
+    const bool ok = g_fg.roomAvailable.wait_until(lock, deadline, room);
+    lock.unlock();
+    static unsigned guards = 0, misses = 0;
+    static double elapsed = 0.;
+    elapsed += (LatencyNow()-start)*1000.;
+    misses += !ok;
+    if (++guards % 120 == 1)
+        Trace("[QP] capacity waits=%u expired=%u avgMs=%.3f",guards,misses,elapsed/guards);
+}
+
 static void FgLimitPendingPairs()
 {
     static const bool enabled = [] {
@@ -1284,13 +1330,44 @@ static void FgPresenter()
     // frame's moment on the screen its own.
     static const bool fenceTrace=DualFrameRelay::enabled("NODIX_FENCE_TRACE");
     static const bool pressureTrace=DualFrameRelay::enabled("NODIX_PRESSURE_TRACE");
+    const auto& stability = FgStallOptions();
+    Trace("[QP] persistent=%d twoPairs=%d asyncShow=%d guard=%d telemetry=%d",
+          stability.persistent, stability.twoPairs, stability.asyncShow, stability.guard, stability.telemetry);
     bool quick = false;
+    // Sample both timelines while the wait is live. A completed compute
+    // mark with an outstanding show mark narrows the delay to presentation.
+    auto checkpoint = [&](const char* stage, UINT64 pair, UINT64 compute, UINT64 target, double start) {
+        Trace("[QP-fence] stage=%s pair=%llu allocator=%u compute=%llu computeDone=%llu show=%llu showDone=%llu elapsedMs=%.3f",
+              stage, pair, alloc_at, compute, lfCore.timeline ? lfCore.timeline->GetCompletedValue() : 0ULL,
+              target, fence->GetCompletedValue(), (LatencyNow()-start)*1000.);
+    };
+    // Use the same auto-reset event for the checkpoint and the remaining
+    // wait. Exactly one registration per mark; never recycle after timeout.
+    auto observeShow = [&](const char* stage, UINT64 target, UINT64 pair, UINT64 compute, double start) {
+        if (FAILED(fence->SetEventOnCompletion(target, event))) return false;
+        DWORD status = WaitForSingleObject(event, stability.telemetry ? 32 : 10000);
+        if (stability.telemetry && status == WAIT_TIMEOUT) {
+            checkpoint(stage, pair, compute, target, start);
+            const double left = 10000. - (LatencyNow()-start)*1000.;
+            status = WaitForSingleObject(event, static_cast<DWORD>(std::clamp(left, 0., 9968.)));
+        }
+        const UINT64 completed = fence->GetCompletedValue();
+        return status == WAIT_OBJECT_0 && completed != UINT64_MAX && completed >= target;
+    };
+    auto waitShow = [&](const char* stage, UINT64 target, UINT64 pair, UINT64 compute) {
+        if (!stability.telemetry || g_fg.failed) return FgAwaitPatient(fence.get(), target);
+        const double start = LatencyNow();
+        const bool ok = observeShow(stage, target, pair, compute, start);
+        if (!ok || LatencyNow()-start >= .002) checkpoint(stage, pair, compute, target, start);
+        return ok;
+    };
+    UINT64 allocPair[4] = {}, allocCompute[4] = {};
     // The next allocator, free of the list it last held.
     auto take = [&]() {
         alloc_at = (alloc_at + 1) % 4;
         alloc = allocs[alloc_at].get();
         if (alloc_mark[alloc_at] && fence->GetCompletedValue() < alloc_mark[alloc_at] &&
-            !FgAwaitPatient(fence.get(), alloc_mark[alloc_at])) return false;
+            !waitShow("allocator", alloc_mark[alloc_at], allocPair[alloc_at], allocCompute[alloc_at])) return false;
         return SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc, nullptr));
     };
     auto send = [&](bool wait = true) {
@@ -1307,12 +1384,13 @@ static void FgPresenter()
         if (FAILED(lfCore.show_queue->Signal(fence.get(), ++value))) return false;
         SpoutAfter(lfCore.show_queue);
         alloc_mark[alloc_at] = value;
+        allocPair[alloc_at] = trace_sequence;
+        allocCompute[alloc_at] = after_mark;
         if(fenceTrace) Trace("[stage] pair=%llu allocator=%u showQ=%p computeQ=%p mark=%llu computeDone=%llu showFence=%llu showDone=%llu wait=%d",
             trace_sequence,alloc_at,(void*)lfCore.show_queue,(void*)lfCore.direct_queue,after_mark,lfCore.timeline->GetCompletedValue(),value,fence->GetCompletedValue(),int(wait));
         if (!wait) return true;
         const double fenceWaitStart = LatencyNow();
-        if (SUCCEEDED(fence->SetEventOnCompletion(value, event)) &&
-            WaitForSingleObject(event, 10000) == WAIT_OBJECT_0 && fence->GetCompletedValue() >= value) {
+        if (observeShow("draw", value, trace_sequence, after_mark, fenceWaitStart)) {
             const double fenceWaitMs = (LatencyNow() - fenceWaitStart) * 1000.0;
             if (fenceTrace || fenceWaitMs >= 100.0)
                 Trace("[dlssg][stage] fence-retire slotAllocator=%u fence=%llu completed=%llu cpuWaitMs=%.3f",
@@ -1676,7 +1754,7 @@ static void FgPresenter()
             if (fence->GetCompletedValue() < held_pairs.front().second)
             {
                 if (!wait) return;
-                if (!FgAwaitPatient(fence.get(), held_pairs.front().second)) {
+                if (!waitShow("retire", held_pairs.front().second, held_pairs.front().first->sequence, held_pairs.front().first->mark)) {
                     g_fg.failed = true;
                     return;
                 }
@@ -1701,7 +1779,12 @@ static void FgPresenter()
                 std::lock_guard<std::mutex> lock(g_fg.mutex);
                 for (auto &s : g_fg.slots) if (s.state == 2) waiting = true;
             }
-            if (!waiting) release(true);
+            // Drain only the oldest outstanding pair at the configured cap,
+            // outside the slot lock. Never wait for this new image here.
+            if (stability.persistent && !NodixQueuePace::CanQueue(unsigned(held_pairs.size()), stability.twoPairs)) {
+                if (!waitShow("retire", held_pairs.front().second, held_pairs.front().first->sequence, held_pairs.front().first->mark)) { g_fg.failed = true; break; }
+                release(false);
+            } else if (!waiting && !stability.asyncShow) release(true);
             if (g_fg.failed) break;
         }
         stood("letting a pair's pictures go (waiting for the card)", round_began);
@@ -1715,7 +1798,10 @@ static void FgPresenter()
             std::unique_lock<std::mutex> lock(g_fg.mutex);
             // (Round 95: a pair shown by the beat whose real frame no beat fell on - `tail`: that frame is shown after
             // all when nothing follows within two beats of its time.)
-            const auto patience = std::chrono::microseconds(!tail ? 250000LL :
+            // With async retirement, wake on producer work or recheck the
+            // last outstanding fence without blocking on an idle pair.
+            const auto patience = std::chrono::microseconds(!tail ?
+                (stability.asyncShow && !held_pairs.empty() ? 2000LL : 250000LL) :
                 std::clamp(static_cast<long long>((tail_moment + pace.delay + 2.0 * tail_beat - LatencyNow()) * 1e6), 500LL, 250000LL));
             const bool ready = g_fg.wake.wait_for(lock, patience, [] {
                 if (g_fg.stop) return true;
@@ -1799,7 +1885,8 @@ static void FgPresenter()
             // With no backlog, let schedule() relearn the delay. Otherwise a
             // one-off timing change could leave us in real-only mode forever.
             queuedPair = queuePresent && protectReal && !stamps && !dumping &&
-                         held_pairs.empty() && chosen->mark && lfCore.show_queue != lfCore.direct_queue;
+                         NodixQueuePace::CanQueue(unsigned(held_pairs.size()), stability.twoPairs) &&
+                         chosen->mark && lfCore.show_queue != lfCore.direct_queue;
             // In queued mode let the decision fence establish the deadline.
             // Still drain FIFO real frames immediately at saturation.
             if (protectReal && (waiting >= kFgPairSlots - 1 ||
@@ -1867,8 +1954,17 @@ static void FgPresenter()
         // real frame at once; the next pair was shown at the delay again, so that frame stood the delay longer than
         // any other: 57 - 63 ms on the screen after a pause, measured with every generator. The delay is the pipe's,
         // not the picture's: it is kept, and such a real frame is shown at its moment + the delay like any other.
+        if (stability.telemetry && (!queuedPair || chosen->sequence % 120 == 0))
+            Trace("[QP-fence] select pair=%llu held=%u queued=%d quick=%d asyncFG=%d realOnly=%d decision=%llu image=%llu",
+                  chosen->sequence, unsigned(held_pairs.size()), int(queuedPair), int(quick),
+                  int(chosen->asyncDecision), int(realOnly), chosen->decisionMark, chosen->mark);
         const bool keep_beat = !chosen->interpolate && pace.delay > 0.0 && !dumped;
         if (!chosen->interpolate && !keep_beat) pace.Forget();
+        // On a synchronous fallback, submit the final real drawing in
+        // DXGI queue order. The synthetic decision must still be checked.
+        const bool asyncReal = stability.asyncShow && protectReal && !quick &&
+            !stamps && !dumping && chosen->mark && held_pairs.size() < 2 &&
+            lfCore.show_queue != lfCore.direct_queue;
         after_mark = chosen->mark;
         after_taken = chosen->taken;
         // What the pair asks of the delay is known once its first picture is
@@ -1971,7 +2067,7 @@ static void FgPresenter()
             if (synthetic && XeSelected() && chosen->denied.load()) { ++denied_frames; return 0; }
             const bool raw = synthetic && XeSelected() && !(chosen->real && picture == chosen->real->low.get());
             // Drawn ahead, it is not waited for here: its moment is a frame or more away.
-            const bool wait = ahead == 0 && !quick;
+            const bool wait = ahead == 0 && !quick && !(asyncReal && !synthetic);
             if (!draw(picture, synthetic, phase, made_phase, raw, ahead, wait)) { g_fg.failed = true; return -1; }
             if (synthetic) dump(chosen->sequence - 1, index + 1);
             d = { 0, began, LatencyNow(), value, wait || stamps, ahead, phase, drawn_into };
@@ -1988,9 +2084,9 @@ static void FgPresenter()
             double drawn = d.drawn;
             // Drawn ahead: as a rule the card was through with it long before now. (A quick pair's Present goes behind
             // its drawing on the card by itself, as before.)
-            if (!d.waited && !quick && fence->GetCompletedValue() < d.mark)
+            if (!d.waited && !quick && !(asyncReal && !synthetic) && fence->GetCompletedValue() < d.mark)
             {
-                if (!FgAwaitPatient(fence.get(), d.mark)) { g_fg.failed = true; return; }
+                if (!waitShow("ahead", d.mark, trace_sequence, after_mark)) { g_fg.failed = true; return; }
                 drawn = LatencyNow();
             }
             // Round 91 (tests\smooth, PresentMon): a picture drawn ahead was copied onto the back buffer at its moment, and
@@ -2218,7 +2314,7 @@ static void FgPresenter()
         after_mark = 0;
         after_taken = 0;
         // Nothing of the pair is let go under a list still on the card.
-        if (quick && value && fence->GetCompletedValue() < value) held_pairs.emplace_back(chosen, value);
+        if ((quick || asyncReal) && value && fence->GetCompletedValue() < value) held_pairs.emplace_back(chosen, value);
         else
         {
             std::lock_guard<std::mutex> lock(g_fg.mutex);
