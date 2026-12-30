@@ -1,7 +1,33 @@
 #pragma once
+#include <algorithm>
+#include <cmath>
 
 // Fixed 2x only. All clock values are seconds on the presenter's clock.
 namespace NodixQueuePace {
+// Count unfinished compute marks, not displayed slots still held by DXGI.
+inline double GateSeconds(unsigned pending, double age, double period)
+{
+    if (pending < 2 || period <= 0.) return 0.;
+    const double excess = std::max(0., age - 1.5 * period);
+    return std::min(0.016, (pending >= 3 ? 0.008 : 0.002) + 0.5 * excess);
+}
+
+// Cap how far we pull the two deadlines forward. A noisy clock or a
+// discontinuity cancels the advance; don't add debt to the next pair.
+struct Margin {
+    double advance = 0., jitter = 0.;
+    double update(double residual, double step) {
+        if (step <= 0. || std::abs(residual) >= step) {
+            advance = jitter = 0.;
+            return 0.;
+        }
+        jitter += 0.125 * (std::abs(residual) - jitter);
+        const double wanted = std::max(0., std::min(0.0025, step * 0.18) - jitter);
+        advance += std::clamp(wanted - advance, -0.0005, 0.0001);
+        return advance;
+    }
+};
+
 inline double Ready(double reported, double submitted, double observed)
 {
     // The event watcher can lag the fence readback. Never clip completion

@@ -8,3 +8,15 @@ foreach($case in @("Base","All") + @($map.Keys)) {
     foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "$case mismatch $key"}}
     Write-Host "$case OK"
 }
+
+$expected["NODIX_NR_FULL_SCALE"]="1"
+$names="Depth","Watch","Split","Admission","Margin"
+foreach ($case in @("Base","All","Watch,Split") + $names) {
+    $selection=$case.Split(',')
+    $flags=@{}
+    & "$PSScriptRoot/../Test-DualGPU.ps1" -Executable "$PSHOME/pwsh.exe" -QueueLatency $selection -Preview | ForEach-Object { $flags[$_.Name]=$_.Value }
+    foreach($key in $map.Keys){$expected["NODIX_FG_$($map[$key])"]=[string][int]($key -eq "QueuePresent")}
+    foreach($key in $names){$expected["NODIX_QP_$($key.ToUpperInvariant())"]=[string][int]($case -eq "All" -or $selection -contains $key)}
+    foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "$case mismatch $key"}}
+    Write-Host "QueueLatency $case OK"
+}

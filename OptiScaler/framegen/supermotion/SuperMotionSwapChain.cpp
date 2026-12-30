@@ -3495,7 +3495,8 @@ static void SyncDlss5ForEngine(Config* cfg)
     }();
     smOpt.dlss5_passes.store(nrPassOverride ? nrPassOverride :
         std::clamp(static_cast<int>(cfg->DlssNrPasses.value_or_default()), 1, 6));
-    smOpt.dlss5_scale.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrWorkingScale.value_or_default() * 100.0f)), 25, 100));
+    static const bool fullScale = DualFrameRelay::enabled("NODIX_NR_FULL_SCALE");
+    smOpt.dlss5_scale.store(fullScale ? 100 : std::clamp(static_cast<int>(std::lround(cfg->DlssNrWorkingScale.value_or_default() * 100.0f)), 25, 100));
     smOpt.dlss5_intensity.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrIntensity.value_or_default() * 100.0f)), 0, 300));
     smOpt.dlss5_tone.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrLocalTone.value_or_default() * 100.0f)), 0, 200));
     smOpt.dlss5_structure.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrLocalStructure.value_or_default() * 100.0f)), 0, 200));
@@ -4432,8 +4433,18 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     const UINT completed = _index;
     _index = (_index + 1) % _gameBufferCount;
 
-    if (_gameWaitable != nullptr)
-        ReleaseSemaphore(_gameWaitable, 1, nullptr);
+    // The application semaphore and DXGI's display waitable are distinct.
+    // Return exactly one credit even on resize, fallback or transfer failure.
+    struct GameCredit {
+        HANDLE handle;
+        void give() {
+            if (handle) ReleaseSemaphore(handle, 1, nullptr);
+            handle = nullptr;
+        }
+        ~GameCredit() { give(); }
+    } credit{_gameWaitable};
+    const bool qpAdmission = _relay && FgLatency().admission && FgRequested() && !g_opti_frame.reset;
+    if (!qpAdmission) credit.give();
 
     if (!_engineReady || !EnsureSuperMotionEngine(_width, _height, _gameFormat))
         return _real->Present(SyncInterval, Flags);
@@ -4497,6 +4508,9 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
             }
         }
     }
+    // Hold the next game credit only through the admission check. If the
+    // game does not request a waitable, limit its return from Present below.
+    credit.give();
     // Keep the gate in end-to-end latency, but separate from transfer time.
     const double transferStart = profileRelay ? PhaseClock() : 0.0;
     if (_relay && !_relay->transfer(_gameQueue, _computeQueue, _presentQueue, _buffers[completed],
@@ -4775,6 +4789,32 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
                   lfCore.direct_queue == _computeQueue;
     ShowPassThrough(g_inproc_pipe);
     dualFgInput = false;
+    if (qpAdmission && generating && !g_fg.stop && !g_fg.failed && lfCore.timeline) {
+        const double from = LatencyNow();
+        if (!_gameWaitable) {
+            std::unique_lock<std::mutex> lock(g_fg.mutex);
+            const UINT64 done = lfCore.timeline->GetCompletedValue();
+            UINT64 oldest = UINT64_MAX;
+            unsigned pending = 0;
+            for (const auto& slot : g_fg.slots) {
+                if ((slot.state != 2 && slot.state != 3) || !slot.asyncDecision || slot.mark <= done) continue;
+                oldest = std::min(oldest, slot.mark);
+                ++pending;
+            }
+            if (pending >= 3)
+                g_fg.progress.wait_for(lock, std::chrono::milliseconds(4), [&] {
+                    return g_fg.stop || g_fg.failed || lfCore.timeline->GetCompletedValue() >= oldest;
+                });
+        }
+        static unsigned samples = 0;
+        static double heldMs = 0;
+        heldMs += 1000.*(LatencyNow()-from);
+        if (++samples == 120) {
+            Trace("[QP] admission gameWaitable=%d returnWaitMs=%.3f", int(_gameWaitable != nullptr), heldMs/samples);
+            samples = 0;
+            heldMs = 0;
+        }
+    }
     return lateGate ? gate() : S_OK;
 }
 

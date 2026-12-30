@@ -18,6 +18,16 @@ int main() {
     assert(close(RealDue(1.,1.002,step),1.002+step/2.));
     assert(close(RealDue(1.1,1.,step),1.+step));
     // A single late phase must not accumulate delay on subsequent pairs.
+    assert(GateSeconds(1,1.,span)==0.);
+    assert(close(GateSeconds(2,0.,span),.002));
+    assert(close(GateSeconds(3,.2,span),.016));
+    Margin margin;
+    for(int i=0;i<100;++i) {
+        const double a=margin.update(0.,step);
+        assert(a>0. && a<=.0025);
+    }
+    assert(close(margin.advance,step*.18));
+    assert(margin.update(step*2,step)==0.);
     double previous=0.;
     for(int i=0;i<375;++i) {
         const double target=1.+i*span;

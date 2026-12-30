@@ -466,3 +466,26 @@ ViT Reuse, A x3, Edit Cache off. The five switches default to off.
 
 Compare presented real and generated counts separately. Include stalls,
 noReal, noSlot, gate wait, preflight timeouts and the actual queue priorities.
+
+## QueuePresent latency experiments (fixed DLSS-G 2x)
+
+Use Test-DualGPU.ps1 -Executable <path> -QueueLatency Base -Preview to
+inspect settings. Remove -Preview to launch. Repeat with Depth, Watch,
+Split, Admission, Margin and All. A PowerShell array such as Watch,Split
+selects a subset. Each run sets all five switches explicitly and keeps
+QueuePresent, receiver COPY, FIFO, ViT Reuse, model A, three passes and
+100% working scale (NODIX_NR_FULL_SCALE=1), with Edit Cache off.
+
+| Switch (NODIX_QP_ prefix) | Experiment |
+| --- | --- |
+| DEPTH | Pace unfinished pairs by age and fence completion. Keep the occupancy gate at saturation. |
+| WATCH | Read the decision on the completion thread with a presenter fallback. |
+| SPLIT | Submit NGX and decision copy before the final image work. Extra allocator submission may cost time. |
+| ADMISSION | Defer game credit through the gate or briefly throttle a saturated non-waitable producer. |
+| MARGIN | Advance both output deadlines by up to 2.5 ms depending on jitter. |
+
+Compare equal steady-state windows. Check [QP] cachedAtEntry, watcher,
+imagePending and decisionMs per 120 accepted interpolations against
+real/generated counts, denials, overruns, gate and return waits, and
+source-to-present latency. A shorter decision wait alone can hide a
+longer producer stall. The image fence still guards the presentation draw.

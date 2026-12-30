@@ -137,6 +137,23 @@ struct FgReal {
     winrt::com_ptr<ID3D12Resource> clean;
     bool has_clean = false;
 };
+// Independent receiver experiments. Disabled unless QueuePresent is selected.
+struct FgLatencyOptions {
+    bool depth, watch, split, admission, margin;
+};
+static const FgLatencyOptions& FgLatency()
+{
+    static const FgLatencyOptions flags = [] {
+        if (!DualFrameRelay::enabled("NODIX_FG_QUEUE_PRESENT")) return FgLatencyOptions{};
+        return FgLatencyOptions{
+            DualFrameRelay::enabled("NODIX_QP_DEPTH"),
+            DualFrameRelay::enabled("NODIX_QP_WATCH"),
+            DualFrameRelay::enabled("NODIX_QP_SPLIT"),
+            DualFrameRelay::enabled("NODIX_QP_ADMISSION"),
+            DualFrameRelay::enabled("NODIX_QP_MARGIN")};
+    }();
+    return flags;
+}
 struct FgSlot {
     std::shared_ptr<FgReal> real, before;
     winrt::com_ptr<ID3D12Resource> interpolated[kFgMost];
@@ -165,6 +182,10 @@ struct FgSlot {
     std::atomic<bool> denied{false};
     winrt::com_ptr<ID3D12Resource> decision;
     bool asyncDecision = false;
+    UINT64 decisionMark = 0;
+    // Zero = not sampled. Reset in state 1, before publishing the new pair.
+    std::atomic<int> verdict{0};
+    std::atomic<bool> byWatcher{false};
     // Round 53, Adaptive MFG (AdaptiveLay): the pair's pictures at the output's own even beat - for each, its moment
     // (absolute, the frame clock's), its place between the two real frames, and what it is (a frame in between, by
     // its index; -1 the real frame after, -2 the real frame before). 0: the pair is shown as always.
@@ -258,6 +279,7 @@ static struct FgState {
     FgSlot slots[kFgPairSlots];
     FgPendingControl pendingControl;
     std::condition_variable roomAvailable;
+    std::condition_variable progress;
     std::mutex mutex;
     std::condition_variable wake;
     std::thread thread;
@@ -599,18 +621,36 @@ static struct FgBankRing
     }
 } fgBanks;
 
+// Called after decisionMark has passed. The watcher holds the slot lock
+// during its short read, so the producer cannot recycle that readback.
+static int FgReadDecision(FgSlot& slot)
+{
+    BYTE* bytes = nullptr;
+    D3D12_RANGE read = {0, 4}, written = {0, 0};
+    if (FAILED(slot.decision->Map(0, &read, reinterpret_cast<void **>(&bytes)))) return 0;
+    const int result = bytes[0] == 0 ? 1 : -1;
+    slot.decision->Unmap(0, &written);
+    return result;
+}
+
 // Called by the presenter while the slot is exclusively in state 3.
 // With normal drawing the pair fence has already passed. Never map early.
 static bool FgDecisionAllows(FgSlot &slot)
 {
     if (!slot.asyncDecision) return true;
-    if (!slot.decision || !slot.mark) return false;
+    if (!slot.decision || !slot.mark || !slot.decisionMark) return false;
+    const UINT64 required = slot.decisionMark;
+    const bool watch = FgLatency().watch;
+    if (watch) {
+        const int cached = slot.verdict.load();
+        if (cached) return cached > 0;
+    }
     const UINT64 done = lfCore.timeline->GetCompletedValue();
     if (done == UINT64_MAX) return false;
-    if (done < slot.mark)
+    if (done < required)
     {
         const double started = LatencyNow();
-        if (!FgAwaitPatient(lfCore.timeline, slot.mark)) return false;
+        if (!FgAwaitPatient(lfCore.timeline, required)) return false;
         const double waited = (LatencyNow() - started) * 1000.0;
         static ULONGLONG lastReport = 0;
         const ULONGLONG tick = GetTickCount64();
@@ -620,12 +660,17 @@ static bool FgDecisionAllows(FgSlot &slot)
             lastReport = tick;
         }
     }
-    BYTE *bytes = nullptr;
-    D3D12_RANGE read = {0, 4}, written = {0, 0};
-    if (FAILED(slot.decision->Map(0, &read, reinterpret_cast<void **>(&bytes)))) return false;
-    const bool allowed = bytes[0] == 0;
-    slot.decision->Unmap(0, &written);
-    return allowed;
+    const UINT64 reached = lfCore.timeline->GetCompletedValue();
+    if (reached == UINT64_MAX || reached < required) return false;
+    if (!watch) return FgReadDecision(slot) > 0;
+    // A missed or coalesced event must not stall the presenter.
+    std::lock_guard<std::mutex> lock(g_fg.mutex);
+    int verdict = slot.verdict.load();
+    if (!verdict) {
+        verdict = FgReadDecision(slot);
+        slot.verdict.store(verdict);
+    }
+    return verdict > 0;
 }
 
 static bool FgRetireBank(bool readyOnly = false)
@@ -700,9 +745,25 @@ static void FgDoneWatch()
         const DWORD got = WaitForMultipleObjects(kFgPairSlots + 1, handles, FALSE, INFINITE);
         if (got >= WAIT_OBJECT_0 + kFgPairSlots) return;
         FgSlot &slot = g_fg.slots[got - WAIT_OBJECT_0];
-        const UINT64 mark = slot.watched.load();
-        if (mark && lfCore.timeline && lfCore.timeline->GetCompletedValue() >= mark && slot.done_at.load() == 0.0)
-            slot.done_at = LatencyNow();
+        if (!lfCore.timeline) continue;
+        const UINT64 completed = lfCore.timeline->GetCompletedValue();
+        if (completed == UINT64_MAX) continue;
+        if (FgLatency().watch || FgLatency().depth || FgLatency().admission) {
+            std::lock_guard<std::mutex> lock(g_fg.mutex);
+            if (slot.state != 2 && slot.state != 3) continue;
+            const UINT64 mark = slot.watched.load();
+            if (mark && completed >= mark && !slot.done_at.load()) slot.done_at = LatencyNow();
+            if (FgLatency().watch && slot.asyncDecision && slot.decision && slot.decisionMark &&
+                completed >= slot.decisionMark && !slot.verdict.load()) {
+                const int decision = FgReadDecision(slot);
+                slot.byWatcher.store(decision != 0);
+                slot.verdict.store(decision);
+            }
+            g_fg.progress.notify_all();
+        } else {
+            const UINT64 mark = slot.watched.load();
+            if (mark && completed >= mark && !slot.done_at.load()) slot.done_at = LatencyNow();
+        }
     }
 }
 
@@ -849,7 +910,30 @@ static void FgLimitPendingPairs()
         if (done != UINT64_MAX && done >= newestMark) ++c.drained;
     }
     if (oldest > 2.5 * c.period) ++c.stale;
-    if (enabled && occupied >= c.limit)
+    if (FgLatency().depth && lfCore.timeline && newestMark && occupied < kFgPairSlots) {
+        const UINT64 completed = lfCore.timeline->GetCompletedValue();
+        UINT64 firstMark = UINT64_MAX;
+        unsigned pending = 0;
+        double age = 0.;
+        for (const auto& s : g_fg.slots) {
+            if ((s.state != 2 && s.state != 3) || !s.asyncDecision || s.mark <= completed) continue;
+            firstMark = std::min(firstMark, s.mark);
+            ++pending;
+            age = std::max(age, now - s.ready_at);
+        }
+        const double seconds = NodixQueuePace::GateSeconds(pending, age, c.period);
+        if (seconds > 0.) {
+            ++c.waits;
+            const double from = LatencyNow();
+            if (!g_fg.progress.wait_for(lock, std::chrono::duration<double>(seconds), [&] {
+                return g_fg.failed || g_fg.stop || lfCore.timeline->GetCompletedValue() >= firstMark;
+            })) ++c.timeouts;
+            c.waitMs += (LatencyNow()-from)*1000.;
+        }
+        static unsigned measured = 0;
+        if (++measured % 120 == 1)
+            Trace("[QP] pending=%u occupied=%u ageMs=%.3f gateBudgetMs=%.3f",pending,occupied,age*1000.,seconds*1000.);
+    } else if (enabled && occupied >= c.limit)
     {
         ++c.waits;
         double seconds = std::clamp(c.period, 0.004, 0.022);
@@ -986,6 +1070,7 @@ static void FgPresenter()
     UINT64 trace_sequence = 0;
     unsigned trace_code = 0;
     FgPace pace;
+    NodixQueuePace::Margin qpMargin;
     const auto& pairPolicy = FgPairPolicy();
     Trace("[DualGPU] realFIFO=%d asyncRescue=%d", int(pairPolicy.realFifo), int(pairPolicy.asyncRescue));
     Trace("[DualGPU] pair switches hysteresis=%d grace=%d nextReady=%d preserveReal=%d dynamicGate=%d min=%u max=%u cooldown=%u gracePct=%u",
@@ -1799,7 +1884,8 @@ static void FgPresenter()
         // (first_at: the moment of the pair's first picture shown - Adaptive MFG's first beat, which may lie anywhere in
         // the pair, round 56: counted as one step in, the delay came out short by the rest and a pair in eight was
         // late, its frames two at once and then a hole of 22 ms; a fixed count's first is one step in, as before.)
-        double syntheticSent = 0.0;
+        double syntheticSent = 0.0, advance = 0.;
+        if (!chosen->interpolate || irregular || realOnly) qpMargin = {};
         const bool queuedTiming = queuedPair && scheduled;
         auto schedule = [&](double began, double drawn, double first_at, double observed) {
             if (realOnly) return; // Do not train the synthetic lead with a real-only rescue.
@@ -1925,6 +2011,7 @@ static void FgPresenter()
             // In queue mode submit the draw first, then observe the existing
             // decision readback exactly once, before training the clock.
             const bool checkEarly = queuedTiming && synthetic;
+            const bool prefetched = checkEarly && chosen->verdict.load() != 0;
             if (checkEarly && (!FgDecisionAllows(*chosen) || chosen->denied.load())) {
                 first = false;
                 scheduled = false;
@@ -1932,6 +2019,21 @@ static void FgPresenter()
                 return;
             }
             const double observed = checkEarly ? LatencyNow() : drawn;
+            if (checkEarly) {
+                static unsigned samples = 0, aheadCount = 0, watchCount = 0, imagePending = 0;
+                static double totalMs = 0.;
+                aheadCount += prefetched;
+                watchCount += chosen->byWatcher.load();
+                imagePending += chosen->decisionMark < chosen->mark &&
+                                lfCore.timeline->GetCompletedValue() < chosen->mark;
+                totalMs += (observed - drawn) * 1000.;
+                if (++samples == 120) {
+                    Trace("[QP] accepted=%u decisionMs=%.3f cachedAtEntry=%u watcher=%u imagePending=%u",
+                          samples, totalMs/samples, aheadCount, watchCount, imagePending);
+                    samples = aheadCount = watchCount = imagePending = 0;
+                    totalMs = 0.;
+                }
+            }
             if (first) { first = false; schedule(began, drawn, ad_phase_now >= 0.0 ? moment : 0.0, observed); }
             // The generator said, once its work was done, that this pair has
             // no frames in between to show: the next picture is drawn over it.
@@ -1957,6 +2059,12 @@ static void FgPresenter()
                     expired = NodixQueuePace::Stale(observed, due, span, newerReady);
                 }
             }
+            if (checkEarly && scheduled && !expired && FgLatency().margin)
+                advance = qpMargin.update(observed - (moment + pace.delay - pace.call), step);
+            if (checkEarly && (pressureTrace || chosen->sequence % 120 == 0))
+                Trace("[QP] sequence=%llu decision=%llu image=%llu cached=%d advanceMs=%.3f readyToCheckMs=%.3f",
+                      chosen->sequence, chosen->decisionMark, chosen->mark, int(prefetched),
+                      advance*1000., (observed-chosen->ready_at)*1000.);
             if (checkEarly && (pressureTrace || chosen->sequence % 120 == 0))
                 Trace("[DualGPU] queuePace pair=%llu decisionMs=%.3f delayMs=%.3f expired=%d",
                       chosen->sequence, (observed-drawn)*1000., pace.delay*1000., int(expired));
@@ -1985,7 +2093,7 @@ static void FgPresenter()
                     if (!queuedTiming && SmoothOn() && late_by > 0.0005 && late_by < span) pace.delay += late_by;
                     else if (late_by > 0.0005 && late_by < span) { slip = late_by; slip_from = phase_now; }
                 }
-                const double nominal = moment + pace.delay - pace.call + slipped(phase_now);
+                const double nominal = moment + pace.delay - pace.call + slipped(phase_now) - advance;
                 const double when = queuedTiming && !synthetic ?
                     NodixQueuePace::RealDue(nominal, syntheticSent, step) : nominal;
                 const double ahead = when - LatencyNow();
@@ -3553,6 +3661,18 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
             g_fg.failed = true; CloseFgResources(); return false;
         }
     }
+    // Split only the asynchronous fixed 2x path. Both marks are monotonically
+    // ordered on the same DIRECT timeline. Never use the first for texture reuse.
+    UINT64 earlyDecision = 0;
+    if (asyncFg && FgLatency().split) {
+        earlyDecision = CmdSubmit();
+        if (!earlyDecision || !CmdOpen()) {
+            if (earlyDecision) FgAwait(lfCore.timeline, earlyDecision, 30000);
+            g_fg.failed = true;
+            CloseFgResources();
+            return false;
+        }
+    }
     FgSlot *slot = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_fg.mutex);
@@ -3590,6 +3710,8 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     // below, once this list is sent.
     // The recorded copy targets the current readback. Give that resource
     // to the presentation slot and take back its last retired decision.
+    slot->byWatcher.store(false);
+    slot->verdict.store(0);
     slot->asyncDecision = asyncFg;
     if (asyncFg) std::swap(slot->decision, g_fg.disable_readback);
     // Hand it the generated textures and reuse its old buffers next frame.
@@ -3624,7 +3746,10 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     const double wait_from = LatencyNow();
     if (!(MsmSelected() && smOpt.msm_ai.load())) FgClearOfPresent();     // (SMAI: held before its network went, above)
     const UINT64 fg_fence = CmdSubmit();
-    if (!fg_fence) { g_fg.failed = true; CloseFgResources(); return false; }
+    if (!fg_fence) {
+        if (earlyDecision) FgAwait(lfCore.timeline, earlyDecision, 30000);
+        g_fg.failed = true; CloseFgResources(); return false;
+    }
     // XeSS MFG: now the library is asked - the frame is on its way into its
     // back buffer - and says which of its pictures the pair's frames in
     // between are drawn into (xe_tap.h): those are the pair's pictures. Not
@@ -3656,6 +3781,7 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
         slot->code = FgFrameCode();
         slot->source_time = (lfCap.window_live || lfCap.live) ? lfCap.stamp : 0.0;
         slot->mark = fg_fence;
+        slot->decisionMark = earlyDecision ? earlyDecision : fg_fence;
         slot->taken = xe_taken;
         slot->watched = fg_fence;
         slot->done_at = 0.0;
@@ -3697,7 +3823,11 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
         ResetEvent(slot->done_event);
         // (XeSS MFG: the pair's work is done when the library's frames are in their place.)
         if (xe_taken) XeTell(xe_taken, slot->done_event);
-        else lfCore.timeline->SetEventOnCompletion(fg_fence, slot->done_event);
+        else {
+            if (earlyDecision && FgLatency().watch)
+                lfCore.timeline->SetEventOnCompletion(earlyDecision, slot->done_event);
+            lfCore.timeline->SetEventOnCompletion(fg_fence, slot->done_event);
+        }
     }
     g_fg.wake.notify_one();
     g_fg_present_fence = fg_fence;

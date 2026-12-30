@@ -25,10 +25,17 @@ param(
     [ValidateSet("Base","Reuse","Copy")][string]$VitProfile="Base",
     [ValidateSet("Base","QueuePresent","FullGate","CollectReady","DisplayPriority","RealPreflight","All")]
     [string[]]$FgSync,
+    [ValidateSet("Base","Depth","Watch","Split","Admission","Margin","All")]
+    [string[]]$QueueLatency,
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if ($QueueLatency) {
+    if ($FgSync -and ($FgSync.Count -ne 1 -or $FgSync[0] -ne "QueuePresent")) { throw "QueueLatency requires QueuePresent alone." }
+    if ($QueueLatency.Count -gt 1 -and ($QueueLatency -contains "Base" -or $QueueLatency -contains "All")) { throw "Use Base or All alone." }
+    $FgSync=@("QueuePresent")
+}
 if ($FgSync) {
     if ($FgSync.Count -gt 1 -and ($FgSync -contains "Base" -or $FgSync -contains "All")) { throw "Use Base or All alone." }
     if ($Profile -notcontains "Copy" -or $Producer -or $Transport -or $ColorPath -or $PairPolicy -or $ReuseGuides -or $PSBoundParameters.ContainsKey("Profile")) {
@@ -183,6 +190,12 @@ if ($FgSync) {
         DisplayPriority="DISPLAY_PRIORITY"; RealPreflight="REAL_PREFLIGHT" }
     foreach ($key in $syncFlags.Keys) {
         $start.EnvironmentVariables["NODIX_FG_$($syncFlags[$key])"] = if ($FgSync -contains "All" -or $FgSync -contains $key) { "1" } else { "0" }
+    }
+}
+if ($QueueLatency) {
+    $start.EnvironmentVariables["NODIX_NR_FULL_SCALE"]="1"
+    foreach ($key in "Depth","Watch","Split","Admission","Margin") {
+        $start.EnvironmentVariables["NODIX_QP_$($key.ToUpperInvariant())"] = if ($QueueLatency -contains "All" -or $QueueLatency -contains $key) { "1" } else { "0" }
     }
 }
 if ($Preview) {
