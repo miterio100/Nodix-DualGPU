@@ -18,6 +18,11 @@
         splitPlanes=enabled("NODIX_SPLIT_PLANE_FENCE");
         decodeEarly=enabled("NODIX_EARLY_GUIDE_DECODE");
         const bool copy=enabled("NODIX_RECEIVER_COPY_QUEUE");
+        const bool pipeline=copy && DualStartup().overlap;
+        // The receiver COPY queue can fetch the guides against their own
+        // cross-adapter fence while the producer is preparing colour.
+        splitPlanes |= pipeline;
+        decodeEarly |= pipeline;
         if (!(advance || releaseEarly || splitPlanes || decodeEarly || copy || enabled("NODIX_PLANE_CONTROL"))) return true;
         if (!asyncCopy || !codec.ready || !codec.z || !codec.mv || codec.rgb ||
             earlyColor || splitColor || nativeColor || directCopy || directMV || batch) {
@@ -206,21 +211,30 @@
             (decodeEarly && RELAY_FAILED(s.decode.list->Close()))) return false;
         ++seq;
         if (rendered && RELAY_FAILED(producerQueue->Signal(rendered.Get(),seq))) return false;
+        const bool pipeline=receiver && DualStartup().overlap;
+        auto fetchGuides=[&]() -> bool {
+            if (RELAY_FAILED(down->Wait(splitPlanes?planeOpen.Get():opened.Get(),
+                                        splitPlanes?job->upload:seq))) return false;
+            s.download.run(down);
+            if (RELAY_FAILED(down->Signal(downloaded.Get(),seq))) return false;
+            job->retired=seq;
+            if (decodeEarly) {
+                if (receiver && RELAY_FAILED(consumer->Wait(downloaded.Get(),seq))) return false;
+                s.decode.run(consumer);
+            }
+            return true;
+        };
+        // planeDone was submitted by stage() before this point. Never
+        // submit the colour wait early: that producer signal is still pending.
+        if (pipeline && !fetchGuides()) return false;
         s.send.run(producerQueue);
         if (RELAY_FAILED(producerQueue->Signal(packedReady.Get(),seq)) ||
             RELAY_FAILED(copier->Wait(packedReady.Get(),seq))) return false;
         s.copy.run(copier.Get());
         if (RELAY_FAILED(copier->Signal(ready.Get(),seq))) return false;
         const bool independent=splitPlanes;
-        if (RELAY_FAILED(down->Wait(independent?planeOpen.Get():opened.Get(),independent?job->upload:seq))) return false;
-        s.download.run(down);
-        if (RELAY_FAILED(down->Signal(downloaded.Get(),seq))) return false;
-        job->retired=seq;
+        if (!pipeline && !fetchGuides()) return false;
         if(stages()) LOG_INFO("[stage] frame={} upload={} ready={} downloaded={} receiver={}",seq,job->upload,ready->GetCompletedValue(),downloaded->GetCompletedValue(),bool(receiver));
-        if (decodeEarly) {
-            if (receiver && RELAY_FAILED(consumer->Wait(downloaded.Get(),seq))) return false;
-            s.decode.run(consumer);
-        }
         if (independent && RELAY_FAILED(down->Wait(opened.Get(),seq))) return false;
         if (receiver) {
             s.fetchColor.run(down);

@@ -10,6 +10,7 @@
 #include "Wire4090.h"
 #include "PlaneTap.h"
 #include "RelayTimeline.h"
+#include "NodixDualProfile.h"
 
 class DualFrameRelay
 {

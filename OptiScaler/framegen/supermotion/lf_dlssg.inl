@@ -178,7 +178,7 @@ static const FgLatencyOptions& FgLatency()
         if (!DualFrameRelay::enabled("NODIX_FG_QUEUE_PRESENT")) return FgLatencyOptions{};
         return FgLatencyOptions{
             DualFrameRelay::enabled("NODIX_QP_DEPTH"),
-            DualFrameRelay::enabled("NODIX_QP_WATCH"),
+            DualStartup().decision || DualFrameRelay::enabled("NODIX_QP_WATCH"),
             DualFrameRelay::enabled("NODIX_QP_SPLIT"),
             DualFrameRelay::enabled("NODIX_QP_ADMISSION"),
             DualFrameRelay::enabled("NODIX_QP_MARGIN")};
@@ -297,6 +297,7 @@ static const FgPairOptions& FgPairPolicy()
 
 // Producer owns the controller. Loss counters are protected by g_fg.mutex.
 struct FgPendingControl {
+    unsigned timeoutRun = 0;
     unsigned leanFrames = 0;
     unsigned limit = 3, frames = 0, waits = 0, timeouts = 0, stale = 0, peak = 0;
     unsigned replaced = 0, late = 0, noReal = 0, noSlot = 0;
@@ -699,6 +700,18 @@ static bool FgDecisionAllows(FgSlot &slot)
     if (done < required)
     {
         const double started = LatencyNow();
+        // Let the existing event thread publish the decision once. Release
+        // the slot mutex while asleep. A missed notification, failed Map or
+        // late event still goes through the authoritative GPU fence below.
+        if (watch && DualStartup().decision && slot.done_event && slot.decisionMark < slot.mark) {
+            std::unique_lock<std::mutex> lk(g_fg.mutex);
+            g_fg.progress.wait_for(lk,std::chrono::milliseconds(8),[&] {
+                return slot.verdict.load()!=0 || g_fg.stop || g_fg.failed ||
+                       lfCore.timeline->GetCompletedValue()>=required;
+            });
+            const int result=slot.verdict.load();
+            if (result) return result>0;
+        }
         const bool ready = FgAwaitPatient(lfCore.timeline, required);
         if ((FgStallOptions().telemetry || QpDisplay().diagnostics) && (!ready || LatencyNow()-started >= .032))
             Trace("[QP-fence] stage=decision pair=%llu required=%llu computeDone=%llu elapsedMs=%.3f",
@@ -1040,6 +1053,15 @@ static void FgLimitPendingPairs()
             seconds = std::clamp(remaining + 0.0005, 0.0005, 0.008);
             if (occupied >= kFgPairSlots - 2) seconds = 0.008;
         }
+        // A flip is not necessarily a retirement. Decay only the soft
+        // admission wait after repeated misses at the nominal depth. Keep
+        // the entire budget for a backlog, a late pair or a missing real.
+        const bool healthy = DualStartup().gate && occupied == targetDepth &&
+            occupied < kFgPairSlots-2 && !c.stale && !c.noSlot && !c.noReal &&
+            !c.realOnly && !c.late && !c.replaced && !c.cooldown &&
+            oldest < 2.0*c.period;
+        if (!healthy) c.timeoutRun=0;
+        seconds=NodixQueuePace::AdmissionBudget(seconds,healthy,c.timeoutRun);
         const auto budget = std::chrono::microseconds(static_cast<long long>(seconds * 1e6));
         const double start = LatencyNow();
         if (!g_fg.roomAvailable.wait_for(lock, budget, [&] {
@@ -1047,7 +1069,10 @@ static void FgLimitPendingPairs()
                 unsigned busy = 0;
                 for (const auto& slot : g_fg.slots) if (slot.state != 0) ++busy;
                 return busy < targetDepth;
-            })) ++c.timeouts;
+            })) {
+            ++c.timeouts;
+            if (healthy) c.timeoutRun=std::min(12u,c.timeoutRun+1);
+        } else c.timeoutRun=0;
         c.waitMs += (LatencyNow() - start) * 1000.0;
     }
     // Back off only when every pair slot is occupied, even after the normal gate.
@@ -1081,7 +1106,7 @@ static void FgLimitPendingPairs()
         if (lost >= 2 || c.stale >= 6 || c.noReal || c.noSlot) {
             next = std::max(policy.minimum, c.limit - 1);
             cooldown = policy.cooldown;
-        } else if (!lost && !c.stale && !c.timeouts && !cooldown) {
+        } else if (!lost && !c.stale && (!c.timeouts || (DualStartup().gate && c.drained>=3 && !c.realOnly)) && !cooldown) {
             stable = std::min(4u, c.stable + 1);
             if (stable == 4 && c.drained >= 3 && c.waits >= 15 && c.limit < policy.maximum) {
                 next = c.limit + 1;
@@ -1095,6 +1120,8 @@ static void FgLimitPendingPairs()
     c = {};
     c.limit = next;
     c.leanFrames = sample.leanFrames;
+    if (DualStartup().gate && !lost && !sample.stale && !sample.realOnly && next==sample.limit)
+        c.timeoutRun=sample.timeoutRun;
     if (QpPipeline().depth && PhasesOn())
         Trace("[QP] depth=%u stable=%u gateMs=%.3f", targetDepth, sample.leanFrames, sample.waitMs);
     c.stable = stable;
@@ -1838,10 +1865,13 @@ static void FgPresenter()
     // pair is taken up or two beats have gone by without one: then it is shown.
     std::shared_ptr<FgReal> tail;
     double tail_moment = 0.0, tail_source = 0.0, tail_beat = 0.0;
+    const bool retireEarly=DualStartup().retire;
     auto release = [&](bool wait) {
         while (!held_pairs.empty())
         {
-            if (fence->GetCompletedValue() < held_pairs.front().second)
+            const auto completedShow=fence->GetCompletedValue();
+            if (completedShow==UINT64_MAX) { g_fg.failed=true; return; }
+            if (completedShow < held_pairs.front().second)
             {
                 if (!wait) return;
                 if (!waitShow("retire", held_pairs.front().second, held_pairs.front().first->sequence, held_pairs.front().first->mark)) {
@@ -1874,7 +1904,7 @@ static void FgPresenter()
             if (stability.persistent && !NodixQueuePace::CanQueue(unsigned(held_pairs.size()), stability.twoPairs)) {
                 if (!waitShow("retire", held_pairs.front().second, held_pairs.front().first->sequence, held_pairs.front().first->mark)) { g_fg.failed = true; break; }
                 release(false);
-            } else if (!waiting && !stability.asyncShow) release(true);
+            } else if (!waiting && !stability.asyncShow && !retireEarly) release(true);
             if (g_fg.failed) break;
         }
         stood("letting a pair's pictures go (waiting for the card)", round_began);
@@ -1891,7 +1921,8 @@ static void FgPresenter()
             // With async retirement, wake on producer work or recheck the
             // last outstanding fence without blocking on an idle pair.
             const auto patience = std::chrono::microseconds(!tail ?
-                (stability.asyncShow && !held_pairs.empty() ? 2000LL : 250000LL) :
+                (!held_pairs.empty() && (retireEarly || stability.asyncShow) ?
+                    (retireEarly ? 1000LL : 2000LL) : 250000LL) :
                 std::clamp(static_cast<long long>((tail_moment + pace.delay + 2.0 * tail_beat - LatencyNow()) * 1e6), 500LL, 250000LL));
             const bool ready = g_fg.wake.wait_for(lock, patience, [] {
                 if (g_fg.stop) return true;
@@ -2207,6 +2238,9 @@ static void FgPresenter()
             // In queue mode submit the draw first, then observe the existing
             // decision readback exactly once, before training the clock.
             const bool checkEarly = queuedTiming && synthetic;
+            // Only the presenter owns held_pairs. Reap finished show work
+            // between phases, without releasing the current pair or waiting.
+            if (retireEarly && !held_pairs.empty()) release(false);
             const bool prefetched = checkEarly && chosen->verdict.load() != 0;
             if (checkEarly && (!FgDecisionAllows(*chosen) || chosen->denied.load())) {
                 first = false;
@@ -2215,6 +2249,7 @@ static void FgPresenter()
                 return;
             }
             const double observed = checkEarly ? LatencyNow() : drawn;
+            if (retireEarly && checkEarly && !held_pairs.empty()) release(false);
             if (checkEarly) {
                 static unsigned samples = 0, aheadCount = 0, watchCount = 0, imagePending = 0;
                 static double totalMs = 0.;

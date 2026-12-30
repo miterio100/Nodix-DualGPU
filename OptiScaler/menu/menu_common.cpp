@@ -5595,6 +5595,43 @@ static void NodixOfferNote(const NodixGenOffer& o)
         ImGui::TextDisabled("FSR MFG: only with the game's DLSS Frame Generation (FG Input: DLSSG via Streamline)");
 }
 
+static void DrawNodixDualSettings(Config* config)
+{
+    if (ImGui::CollapsingHeader("NODIX Dual GPU - NR & presentation"))
+    {
+        ImGui::TextWrapped("Save the INI and restart the game to apply. Enable DLSS 5 below. "
+                           "The custom profile overrides launcher passes and resolution.");
+        auto toggle = [](const char* label, auto& setting) {
+            bool value = setting.value_or_default();
+            if (ImGui::Checkbox(label, &value)) setting = value;
+        };
+        toggle("Use custom NR profile", config->DualUseMenu);
+        ImGui::BeginDisabled(!config->DualUseMenu.value_or_default());
+        int count = std::clamp(config->DualPasses.value_or_default(), 1, 6);
+        if (ImGui::SliderInt("NR passes##dual", &count, 1, 6, "x%d", ImGuiSliderFlags_AlwaysClamp))
+            config->DualPasses = count;
+        auto resolution = [](const char* label, auto& setting) {
+            int pct = std::clamp(setting.value_or_default(), 25, 100);
+            if (ImGui::SliderInt(label, &pct, 25, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+                setting = pct;
+        };
+        const bool individual = count == 2 || count == 3;
+        resolution(individual ? "Pass 1##dual" : "All passes##dual", config->DualPass1);
+        if (individual) resolution("Pass 2##dual", config->DualPass2);
+        if (count == 3) resolution("Pass 3##dual", config->DualPass3);
+        ImGui::TextWrapped("Separate resolutions require model A, motion, depth and Edit Cache off. "
+                           "1 or 4-6 passes use a common resolution.");
+        ImGui::EndDisabled();
+        ImGui::SeparatorText("Presentation experiments");
+        toggle("Adaptive Gate##dual", config->DualAdaptiveGate);
+        toggle("Deferred Present##dual", config->DualDeferredPresent);
+        toggle("Early Retirement##dual", config->DualEarlyRetirement);
+        toggle("Async FG Decision##dual", config->DualAsyncDecision);
+        toggle("Transfer Overlap##dual", config->DualTransferOverlap);
+        ImGui::TextWrapped("Launcher flags for individual experiments take priority over these checkboxes.");
+    }
+}
+
 void MenuCommon::RenderSuperMotionSettings(RenderMenuContext& ctx)
 {
     auto& state = ctx.state;
@@ -5610,6 +5647,7 @@ void MenuCommon::RenderSuperMotionSettings(RenderMenuContext& ctx)
             return;
 
         ScopedCard nativeCard { "Super Motion (NODIX MFG) Settings" };
+        DrawNodixDualSettings(config);
         int nativeEngine = config->SM_Engine.value_or_default();
         if ((state.nodixEnabler || state.activeFgInput == FGInput::NvngxFG) &&
             (!config->SM_Engine.has_value() ||
@@ -5906,6 +5944,8 @@ void MenuCommon::RenderSuperMotionSettings(RenderMenuContext& ctx)
         ShowTooltip("Super Motion on / off and its multiplier (the FG hotkey toggles the same switch).\n"
                     "Default follows the game's own DLSS FG setting.");
     }
+
+    DrawNodixDualSettings(config);
 
     // NODIX r138: DLSS 5 in one slider, as Frame Gen above: Off, or a ready mix of the neural pass's resolution and
     // its passes. The detailed controls (any resolution, x1..x6) stay in section 8; a mix that is none of these

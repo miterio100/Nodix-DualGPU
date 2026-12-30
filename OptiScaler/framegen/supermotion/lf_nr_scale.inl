@@ -11,6 +11,14 @@ struct ScaleConfig {
     }
 };
 static const ScaleConfig& ScaleOptions() {
+    const auto& dual=DualStartup();
+    if (dual.menu) {
+        // Use the same percentage for both axes. Uniform mode uses the
+        // ordinary NR scaler, without allocating per-pass profiles.
+        static const ScaleConfig custom{dual.separateScales(), false, true, true, true,
+            {UINT(dual.second), UINT(dual.third)}, {100,100}};
+        return custom;
+    }
     static const ScaleConfig cfg{
         DualFrameRelay::enabled("NODIX_NR_PER_PASS"),
         DualFrameRelay::enabled("NODIX_NR_ASYMMETRIC"),

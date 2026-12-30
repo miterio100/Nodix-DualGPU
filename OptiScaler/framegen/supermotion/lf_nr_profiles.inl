@@ -27,11 +27,13 @@ static ScaleProfile* SelectScaleProfile(UINT w,UINT h) {
     const auto& cfg=ScaleOptions();
     if ((!cfg.perPass && !cfg.axes) || !scaleHeap || !scalePso || !scaleRoot) return nullptr;
     NrScalePlan::Size dims[3]{};
-    static const UINT first=ScaleConfig::read("NODIX_NR_PASS1",100);
+    static const UINT first=DualStartup().menu ? UINT(DualStartup().first) :
+        ScaleConfig::read("NODIX_NR_PASS1",100);
+    const bool two=DualStartup().menu && DualStartup().passes==2;
     dims[2]=NrScalePlan::Dimensions(w,h,first,false,first);
     for (UINT i=0;i<2;++i)
         dims[i]=NrScalePlan::Dimensions(w,h,cfg.percent[cfg.perPass ? i : 0],cfg.axes,cfg.vertical[i]);
-    if (first==100 && NrScalePlan::Same(dims[0],{w,h}) && NrScalePlan::Same(dims[1],{w,h})) return nullptr;
+    if (first==100 && NrScalePlan::Same(dims[0],{w,h}) && (two || NrScalePlan::Same(dims[1],{w,h}))) return nullptr;
     const UINT count=cfg.cache ? 2u : 1u;
     for (UINT i=0;i<count;++i) {
         auto& p=scaleProfiles[i];
@@ -53,9 +55,10 @@ static ScaleProfile* SelectScaleProfile(UINT w,UINT h) {
     p.release();
     currentScaleProfile=&p;
     p.width=w; p.height=h;
-    p.fused=cfg.overlap && NrScalePlan::Same(dims[0],dims[1]);
+    p.fused=!two && cfg.overlap && NrScalePlan::Same(dims[0],dims[1]);
     p.failed=true;
     for (UINT i=0;i<(first==100 ? 2u : 3u);++i) {
+        if (two && i==1) continue;
         const auto size=dims[i];
         p.sizes[i]=size;
         const auto fmt=DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -69,7 +72,8 @@ static ScaleProfile* SelectScaleProfile(UINT w,UINT h) {
         }
     }
     p.failed=false;
-    Trace("[NR-scale] A %ux%u / %ux%u / %ux%u fused=%d async=%d depth=%d cache=%u",
+    if (two) Trace("[NR-scale] A %ux%u / %ux%u",dims[2].w,dims[2].h,dims[0].w,dims[0].h);
+    else Trace("[NR-scale] A %ux%u / %ux%u / %ux%u fused=%d async=%d depth=%d cache=%u",
           dims[2].w,dims[2].h,dims[0].w,dims[0].h,dims[1].w,dims[1].h,p.fused,cfg.overlap,cfg.protectEdges,count);
     return &p;
 }

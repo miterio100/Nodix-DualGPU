@@ -4,6 +4,10 @@
 
 // Fixed 2x only. All clock values are seconds on the presenter's clock.
 namespace NodixQueuePace {
+inline double AdmissionBudget(double seconds, bool healthy, unsigned timeouts) {
+    if (!healthy || timeouts < 3) return seconds;
+    return std::min(seconds, timeouts >= 8 ? 0.001 : 0.0025);
+}
 // Extra time is only for a single ready successor with spare queue space.
 inline double Grace(double step, unsigned waiting, unsigned ready, unsigned held) {
     if (step <= 0. || waiting > 2 || ready != 1 || held >= 2) return 0.;

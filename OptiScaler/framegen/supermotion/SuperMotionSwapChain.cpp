@@ -3493,6 +3493,14 @@ static void SyncDlss5ForEngine(Config* cfg)
         return GetEnvironmentVariableA("NODIX_NR_PASSES", v, sizeof(v)) == 1 &&
             v[0] >= '1' && v[0] <= '4' ? v[0] - '0' : 0;
     }();
+    const auto& dual = DualStartup();
+    if (dual.menu) {
+        smOpt.dlss5_passes.store(dual.passes);
+        const bool perPass = dual.separateScales() && smOpt.dlss5_model.load()==0 &&
+                             !dlss5::EditCache::enabled();
+        smOpt.dlss5_scale.store(perPass ? 100 : dual.first);
+        return;
+    }
     smOpt.dlss5_passes.store(nrPassOverride ? nrPassOverride :
         std::clamp(static_cast<int>(cfg->DlssNrPasses.value_or_default()), 1, 6));
     static const bool fullScale = DualFrameRelay::enabled("NODIX_NR_FULL_SCALE");
@@ -3745,6 +3753,10 @@ SuperMotionSwapChain::SuperMotionSwapChain(IDXGISwapChain1* real, ID3D12Device* 
     const LUID a = _device->GetAdapterLuid(), b = _engineDevice->GetAdapterLuid();
     if (a.LowPart != b.LowPart || a.HighPart != b.HighPart)
     {
+        const auto& tune = DualStartup();
+        LOG_INFO("[NodixDual] gate={} deferred={} retire={} decision={} overlap={} menu={} passes={} scales={}/{}/{}",
+                 tune.gate,tune.deferPresent,tune.retire,tune.decision,tune.overlap,tune.menu,
+                 tune.passes,tune.first,tune.second,tune.third);
         _relay = new DualFrameRelay;
         if (!_relay->init(_device, _engineDevice))
         {
@@ -4462,7 +4474,8 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     static const bool directColor = DualFrameRelay::enabled("NODIX_DIRECT_COLOR");
     static const bool asyncLuma = DualFrameRelay::enabled("NODIX_ASYNC_LUMA") ||
                                   DualFrameRelay::enabled("NODIX_TRIPLE_LUMA");
-    static const bool adaptivePresent = DualFrameRelay::enabled("NODIX_ADAPTIVE_PRESENT");
+    static const bool adaptivePresent = DualStartup().deferPresent ||
+        DualFrameRelay::enabled("NODIX_ADAPTIVE_PRESENT");
     auto* bridge = directColor && lfCore.direct_queue == _computeQueue ? lfCap.bridge12 : nullptr;
     if (_relay && _relay->failed()) return _relay->failure();
     const bool profileRelay = _relay && PhasesOn();
@@ -4572,8 +4585,16 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
             seen=drawing=sending=behind=0;
         }
     }
+    const double deferredAt = lateGate && DualStartup().deferPresent ? PhaseClock() : 0.;
     auto gate = [&]() -> HRESULT {
         static unsigned deferredGates=0;
+        static unsigned hidden=0;
+        static double overlapMs=0.;
+        if (deferredAt>0.) {
+            overlapMs+=PhaseClock()-deferredAt;
+            const auto finished=_gameFence->GetCompletedValue();
+            hidden+=finished!=UINT64_MAX && finished>=fv-1;
+        }
         deferredGates+=lateGate;
         static double held = 0.0;
         static unsigned held_frames = 0, frames = 0;
@@ -4602,6 +4623,10 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
                   "each on average (Low Latency %s)", held_frames, frames, held_frames ? 1000.0 * held / held_frames : 0.0,
                   smOpt.low_latency.load() != 0 ? "on" : "off");
             if (adaptivePresent) Trace("[DualGPU] deferred gate %u/%u", deferredGates,frames);
+            if (deferredGates && DualStartup().deferPresent)
+                Trace("[NodixDual] deferred=%u completeAtReturn=%u submissionWindowMs=%.3f",
+                      deferredGates,hidden,overlapMs/deferredGates);
+            hidden=0; overlapMs=0.;
             deferredGates=0;
             held = 0.0;
             held_frames = frames = 0;

@@ -477,6 +477,16 @@ bool Config::Reload(std::filesystem::path iniPath)
             else
                 DlssNrScalingDownscaler.reset();
             DlssNrPasses.set_from_config(readUInt("DlssNr", "Passes"));
+            DualAdaptiveGate.set_from_config(readBool("NodixDual", "AdaptiveGate"));
+            DualDeferredPresent.set_from_config(readBool("NodixDual", "DeferredPresent"));
+            DualEarlyRetirement.set_from_config(readBool("NodixDual", "EarlyRetirement"));
+            DualAsyncDecision.set_from_config(readBool("NodixDual", "AsyncDecision"));
+            DualTransferOverlap.set_from_config(readBool("NodixDual", "TransferOverlap"));
+            DualUseMenu.set_from_config(readBool("NodixDual", "UseMenu"));
+            DualPasses.set_from_config(readInt("NodixDual", "Passes"));
+            DualPass1.set_from_config(readInt("NodixDual", "Pass1"));
+            DualPass2.set_from_config(readInt("NodixDual", "Pass2"));
+            DualPass3.set_from_config(readInt("NodixDual", "Pass3"));
             DlssNrWhitePointScale.set_from_config(readFloat("DlssNr", "WhitePointScale"));
             DlssNrReplaceDetailStrength.set_from_config(readFloat("DlssNr", "ReplaceDetailStrength"));
             DlssNrResidualConfidenceSensitivity.set_from_config(readFloat("DlssNr", "ResidualConfidenceSensitivity"));
@@ -1979,6 +1989,16 @@ bool Config::SaveIni()
         ini.SetValue("DlssNr", "ScalingDownscaler", GetIntValue(Instance()->DlssNrScalingDownscaler).c_str());
 
         ini.SetValue("DlssNr", "Passes", GetIntValue(Instance()->DlssNrPasses.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "AdaptiveGate", GetBoolValue(Instance()->DualAdaptiveGate.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "DeferredPresent", GetBoolValue(Instance()->DualDeferredPresent.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "EarlyRetirement", GetBoolValue(Instance()->DualEarlyRetirement.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "AsyncDecision", GetBoolValue(Instance()->DualAsyncDecision.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "TransferOverlap", GetBoolValue(Instance()->DualTransferOverlap.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "UseMenu", GetBoolValue(Instance()->DualUseMenu.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Passes", GetIntValue(Instance()->DualPasses.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Pass1", GetIntValue(Instance()->DualPass1.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Pass2", GetIntValue(Instance()->DualPass2.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Pass3", GetIntValue(Instance()->DualPass3.value_for_config()).c_str());
         ini.SetValue("DlssNr", "ReplaceDetailStrength",
                      GetFloatValue(Instance()->DlssNrReplaceDetailStrength.value_for_config()).c_str());
         ini.SetValue("DlssNr", "ResidualConfidenceSensitivity",

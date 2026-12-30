@@ -445,6 +445,17 @@ class Config
     // Sequential layers with independent histories; up to 30 when unlocked.
     CustomOptional<uint32_t> DlssNrPasses { 1 };
 
+    CustomOptional<bool> DualAdaptiveGate { false };
+    CustomOptional<bool> DualDeferredPresent { false };
+    CustomOptional<bool> DualEarlyRetirement { false };
+    CustomOptional<bool> DualAsyncDecision { false };
+    CustomOptional<bool> DualTransferOverlap { false };
+    CustomOptional<bool> DualUseMenu { false };
+    CustomOptional<int> DualPasses { 3 };
+    CustomOptional<int> DualPass1 { 100 };
+    CustomOptional<int> DualPass2 { 70 };
+    CustomOptional<int> DualPass3 { 70 };
+
     // Manual white-point divisor for the HDR-to-model encode.
     CustomOptional<float> DlssNrWhitePointScale { 1.0f };
     CustomOptional<float> DlssNrReplaceDetailStrength { 0.0f };

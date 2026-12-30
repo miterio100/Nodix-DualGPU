@@ -594,3 +594,33 @@ native and partial frames. Verify [ViT] and timing logs too. Per-pass stamps
 cover NGX evaluations only. Compare end-to-end latency and full GPU times
 including downsampling and resolve. Measure the same scene after warm-up.
 Custom also supports -Pass1 90 -Pass2 80 -Pass3 80 with -NrOptions PerPass,Async,Depth,Cache. NODIX_NR_PASS1 defaults to 100. Reduced first passes resolve back onto the full-size anchor before the two refinements.
+
+## Dual GPU presentation experiments
+
+Open **Super Motion (NODIX MFG) Settings** and expand **NODIX Dual GPU - NR & presentation**.
+Save Settings and restart the game for each run. Leave DLSS 5 enabled.
+With Use custom NR profile off, the launcher controls passes and scale.
+With it on, the saved profile overrides those launcher settings. The initial
+selection is 3 passes at 100/70/70. Two and three passes support separate
+percentages on each axis together with model A, depth, motion and Edit Cache off.
+At 3440x1440 the 70% passes use 2408x1008. Matching refinement sizes permit
+a single downscale and resolve. One or four to six passes share a single
+percentage. Extra passes may serialize. Inspect [NR-scale] for fallback to
+native resolution if a feature or a guide is unavailable.
+
+Keep SR/RR and rendering on the 4090, NR/FG and presentation on the 5080.
+Use Receiver COPY, FIFO, Split, TwoPairs and fixed 2x. Run a baseline with all
+five boxes cleared, then one per run, then all together. Keep the same scene.
+The [NodixDual] startup log reports the selected switches. The reported menu
+scales apply only when menu=true. Set a corresponding environment variable
+to 0 or 1 to override that box for one run.
+
+| Switch | Environment variable | Behaviour |
+| --- | --- | --- |
+| Adaptive Gate | NODIX_ADAPTIVE_GATE | Shorten repeated admission timeouts at nominal depth, restoring the normal budget on backlog. |
+| Deferred Present | NODIX_DEFERRED_PRESENT | Reuse the deferred game fence path with Low Latency enabled. Measure how often submission hides the wait. |
+| Early Retirement | NODIX_EARLY_RETIREMENT | Recheck completed show fences between phases and when idle. |
+| Async FG Decision | NODIX_ASYNC_DECISION | Let the event watcher read the split decision, falling back to the original fence check. |
+| Transfer Overlap | NODIX_TRANSFER_OVERLAP | Queue guide download and decode ahead of colour submission on the Receiver COPY path. |
+
+Leave legacy NODIX_ADAPTIVE_PRESENT and NODIX_QP_WATCH off for baseline comparisons.

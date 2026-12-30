@@ -5,8 +5,14 @@
 
 int main() {
     using namespace NodixQueuePace;
+    assert(AdmissionBudget(.008,true,2)==.008);
+    assert(AdmissionBudget(.008,true,3)==.0025);
+    assert(AdmissionBudget(.008,true,8)==.001);
+    assert(AdmissionBudget(.008,false,12)==.008);
+    assert(AdmissionBudget(.0005,true,9)==.0005);
     {
         using namespace NrScalePlan;
+        assert(Same(Dimensions(3440,1440,70,false,100),{2408,1008}));
         assert(Same(Dimensions(3440,1440,100,false,90),{3440,1440}));
         assert(Same(Dimensions(3440,1440,90,false,100),{3096,1296}));
         assert(Same(Dimensions(3840,2160,90,true,100),{3456,2160}));
