@@ -843,7 +843,8 @@ static void FgLimitPendingPairs()
         // On the relay path, wake around the presenter's next slot release
         // instead of sleeping for a full cadence period. This keeps the
         // producer's pending-pair gate aligned with the separate show queue.
-        if (policy.dynamicGate || lfRelay.on) {
+        if (policy.dynamicGate ||
+            (lfCore.show_queue != nullptr && lfCore.show_queue != lfCore.direct_queue)) {
             const double due = g_fg_present_due.load();
             const double lastFlip = g_fg_present_went.load();
             const double beat = c.period * 0.5;
@@ -1183,7 +1184,7 @@ static void FgPresenter()
         alloc_mark[alloc_at] = value;
         if (!wait) return true;
         if (SUCCEEDED(fence->SetEventOnCompletion(value, event)) &&
-            WaitForSingleObject(event, 2000) == WAIT_OBJECT_0 && fence->GetCompletedValue() >= value) return true;
+            WaitForSingleObject(event, 10000) == WAIT_OBJECT_0 && fence->GetCompletedValue() >= value) return true;
         Trace("[dlssg] a drawing was not done in two seconds (fence %llu of %llu; the card: 0x%08X)", fence->GetCompletedValue(), value,
               (unsigned)lfCore.device->GetDeviceRemovedReason());
         return false;
