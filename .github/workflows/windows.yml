@@ -61,6 +61,8 @@ jobs:
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
           cl /std:c++20 /utf-8 /EHsc tests\nr_vit_reuse_smoke.cpp /Fe:vit-check.exe || exit /b 1
           vit-check.exe || exit /b 1
+          cl /std:c++20 /utf-8 /EHsc tests\queue_present_pace.cpp /Fe:pace-check.exe || exit /b 1
+          pace-check.exe || exit /b 1
       - name: Compile Release x64
         shell: cmd
         run: msbuild OptiScaler.sln /m:2 /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:PostBuildEventUseInBuild=false /v:minimal

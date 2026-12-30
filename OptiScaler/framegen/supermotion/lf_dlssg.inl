@@ -1,3 +1,4 @@
+#include "QueuePresentPace.h"
 // lf_dlssg.inl - DLSS MFG on a captured picture: NVIDIA's frame generation
 // runtime (nvngx_dlssg.dll) given the captured colour and a flat depth plane,
 // its frames in between shown by a presenter of its own (lf_fg_pace.inl says
@@ -1622,6 +1623,9 @@ static void FgPresenter()
         FgSlot *chosen = nullptr;
         bool realOnly = false;
         bool protectReal = false;
+        bool queuedPair = false;
+        static const bool queuePresent = DualFrameRelay::enabled("NODIX_FG_QUEUE_PRESENT");
+        static const bool dumping = [] { char v[4] = {}; return GetEnvironmentVariableA("LF_FG_DUMP", v, sizeof(v)) != 0 || GetLastError() == ERROR_INSUFFICIENT_BUFFER; }();
         {
             std::unique_lock<std::mutex> lock(g_fg.mutex);
             // (Round 95: a pair shown by the beat whose real frame no beat fell on - `tail`: that frame is shown after
@@ -1709,8 +1713,12 @@ static void FgPresenter()
             // learning a longer pacing delay when a burst fills the queue.
             // With no backlog, let schedule() relearn the delay. Otherwise a
             // one-off timing change could leave us in real-only mode forever.
+            queuedPair = queuePresent && protectReal && !stamps && !dumping &&
+                         held_pairs.empty() && chosen->mark && lfCore.show_queue != lfCore.direct_queue;
+            // In queued mode let the decision fence establish the deadline.
+            // Still drain FIFO real frames immediately at saturation.
             if (protectReal && (waiting >= kFgPairSlots - 1 ||
-                (waiting > 1 && pace.delay > 0.0 && LatencyNow() >= chosen->moment + pace.delay)))
+                (!queuedPair && waiting > 1 && pace.delay > 0.0 && LatencyNow() >= chosen->moment + pace.delay)))
                 realOnly = true;
             if(pressureTrace) Trace("[stage] selected pair=%llu mark=%llu waiting=%u ageMs=%.3f overdueMs=%.3f realOnly=%d",chosen->sequence,chosen->mark,unsigned(waiting),1000.*(LatencyNow()-chosen->ready_at),1000.*(LatencyNow()-chosen->moment-pace.delay),int(realOnly));
             chosen->state = 3;
@@ -1741,7 +1749,7 @@ static void FgPresenter()
         if (chosen->interpolate) { given += chosen->count; pair_count = chosen->count; ++given_pairs; }
         // A pair whose pictures a test asked for (LF_FG_DUMP) is drawn whole, late or not:
         // writing them out is what makes it late.
-        static const bool dumping = [] { char v[4] = {}; return GetEnvironmentVariableA("LF_FG_DUMP", v, sizeof(v)) != 0 || GetLastError() == ERROR_INSUFFICIENT_BUFFER; }();
+
         const bool dumped = dumping && FgDumpWanted(chosen->sequence - 1);
         if (dumped) realOnly = false;
         if (dumped) protectReal = false;
@@ -1759,9 +1767,7 @@ static void FgPresenter()
         // FIFO fixed 2x: same queue as DXGI, one outstanding pair at most.
         // send() waits on the producer mark on GPU. held_pairs protects inputs
         // and take() checks each allocator's own fence before reuse.
-        static const bool queuePresent = DualFrameRelay::enabled("NODIX_FG_QUEUE_PRESENT");
-        if (queuePresent && protectReal && !stamps && !dumping && !dumped &&
-            held_pairs.empty() && chosen->mark && lfCore.show_queue != lfCore.direct_queue) {
+        if (queuedPair) {
             static unsigned queuedPairs = 0;
             if (++queuedPairs % 120 == 1)
                 Trace("[DualGPU] queuePresent pairs=%u mark=%llu", queuedPairs, chosen->mark);
@@ -1793,11 +1799,15 @@ static void FgPresenter()
         // (first_at: the moment of the pair's first picture shown - Adaptive MFG's first beat, which may lie anywhere in
         // the pair, round 56: counted as one step in, the delay came out short by the rest and a pair in eight was
         // late, its frames two at once and then a hole of 22 ms; a fixed count's first is one step in, as before.)
-        auto schedule = [&](double began, double drawn, double first_at) {
+        double syntheticSent = 0.0;
+        const bool queuedTiming = queuedPair && scheduled;
+        auto schedule = [&](double began, double drawn, double first_at, double observed) {
             if (realOnly) return; // Do not train the synthetic lead with a real-only rescue.
             const double done_told = chosen->done_at.load();
-            const double done = done_told > 0.0 ? std::min(done_told, drawn) : std::max(began, drawn - pace.lead[chosen->count ? 1 : 0]);
-            pace.Took(drawn - std::max(began, done), chosen->count != 0);
+            const double done = queuedTiming ? NodixQueuePace::Ready(done_told, drawn, observed) :
+                (done_told > 0.0 ? std::min(done_told, drawn) : std::max(began, drawn - pace.lead[chosen->count ? 1 : 0]));
+            // Only charge CPU recording once. The decision wait is in done.
+            pace.Took(queuedTiming ? drawn - began : drawn - std::max(began, done), chosen->count != 0);
             if (!scheduled) return;
             const double first_step = first_at > 0.0 ? std::max(0.0, first_at - chosen->prev_moment) : step;
             const double need = done - chosen->prev_moment - first_step + pace.lead[chosen->count ? 1 : 0] + pace.call + 0.0003;
@@ -1912,15 +1922,45 @@ static void FgPresenter()
                 copied = true;
             }
             const bool led = first;
-            if (first) { first = false; schedule(began, drawn, ad_phase_now >= 0.0 ? moment : 0.0); }
+            // In queue mode submit the draw first, then observe the existing
+            // decision readback exactly once, before training the clock.
+            const bool checkEarly = queuedTiming && synthetic;
+            if (checkEarly && (!FgDecisionAllows(*chosen) || chosen->denied.load())) {
+                first = false;
+                scheduled = false;
+                ++denied_frames;
+                return;
+            }
+            const double observed = checkEarly ? LatencyNow() : drawn;
+            if (first) { first = false; schedule(began, drawn, ad_phase_now >= 0.0 ? moment : 0.0, observed); }
             // The generator said, once its work was done, that this pair has
             // no frames in between to show: the next picture is drawn over it.
             // (Only one at a time is drawn where that can come after the drawing: DLSS MFG, FgDrawAhead.)
-            if (synthetic && (!FgDecisionAllows(*chosen) || (d.ahead == 0 && chosen->denied.load()))) { ++denied_frames; return; }
+            if (synthetic && !checkEarly && (!FgDecisionAllows(*chosen) || (d.ahead == 0 && chosen->denied.load()))) { ++denied_frames; return; }
             // A phase can expire during the GPU/NGX waits after prepare().
             // The real frame follows in this plan and overwrites the back buffer.
-            if (protectReal && synthetic && pace.delay > 0.0 &&
-                LatencyNow() >= chosen->moment + pace.delay) {
+            bool expired = false;
+            if (protectReal && synthetic && pace.delay > 0.0) {
+                const double due = chosen->moment + pace.delay;
+                if (!queuedTiming) expired = LatencyNow() >= due;
+                else if (observed >= due + span) {
+                    // Snapshot successor marks under the same lock as publication.
+                    // Never wait for the GPU while holding the slot mutex.
+                    const UINT64 completed = lfCore.timeline->GetCompletedValue();
+                    bool newerReady = false;
+                    if (completed != UINT64_MAX) {
+                        std::lock_guard<std::mutex> lock(g_fg.mutex);
+                        for (const auto& slot : g_fg.slots)
+                            if (slot.state == 2 && slot.sequence > chosen->sequence &&
+                                slot.mark && slot.mark <= completed) { newerReady = true; break; }
+                    }
+                    expired = NodixQueuePace::Stale(observed, due, span, newerReady);
+                }
+            }
+            if (checkEarly && (pressureTrace || chosen->sequence % 120 == 0))
+                Trace("[DualGPU] queuePace pair=%llu decisionMs=%.3f delayMs=%.3f expired=%d",
+                      chosen->sequence, (observed-drawn)*1000., pace.delay*1000., int(expired));
+            if (expired) {
                 if (pressureTrace) Trace("[stage] synthetic expired after draw pair=%llu", chosen->sequence);
                 ++pace.skipped;
                 ++late_frames;
@@ -1942,10 +1982,13 @@ static void FgPresenter()
                     // frame after it is that much later: the delay is what the late frame left it, and comes back
                     // slowly (FgPace::Took). Made up, the pair's frames stood closer than a step - the picture faster
                     // for a pair after every frame that came late.)
-                    if (SmoothOn() && late_by > 0.0005 && late_by < span) pace.delay += late_by;
+                    if (!queuedTiming && SmoothOn() && late_by > 0.0005 && late_by < span) pace.delay += late_by;
                     else if (late_by > 0.0005 && late_by < span) { slip = late_by; slip_from = phase_now; }
                 }
-                const double when = moment + pace.delay - pace.call + slipped(phase_now), ahead = when - LatencyNow();
+                const double nominal = moment + pace.delay - pace.call + slipped(phase_now);
+                const double when = queuedTiming && !synthetic ?
+                    NodixQueuePace::RealDue(nominal, syntheticSent, step) : nominal;
+                const double ahead = when - LatencyNow();
                 if (ahead > 0.25)
                 {
                     static ULONGLONG told = 0;
@@ -1980,7 +2023,10 @@ static void FgPresenter()
             // Drawn ahead: onto the back buffer now, the Present behind it on the card (round 91: unless done already).
             if (d.picture && !copied && !copyOnto(d.picture)) { g_fg.failed = true; return; }
             if (!flip(synthetic, source_time)) g_fg.failed = true;
-            else if (synthetic) { ++made_shown; ++given_shown; }
+            else if (synthetic) {
+                if (queuedTiming) syntheticSent = called;
+                ++made_shown; ++given_shown;
+            }
             g_fg_present_went = LatencyNow();
             wave(moment);
             stood("the Present", called);
@@ -1998,7 +2044,7 @@ static void FgPresenter()
                     const Planned &f = plan[next];
                     // Too late to be told from the next one: shown now it would only push that one back (the
                     // two-at-once of before).
-                    if (f.pass_at > 0.0 && LatencyNow() > f.pass_at + pace.delay + (f.slip_phase >= 0.0 ? slipped(f.slip_phase) : 0.0))
+                    if (!(queuedTiming && f.synthetic) && f.pass_at > 0.0 && LatencyNow() > f.pass_at + pace.delay + (f.slip_phase >= 0.0 ? slipped(f.slip_phase) : 0.0))
                     { ++pace.skipped; ++late_frames; ++next; continue; }
                     Drawn d = {};
                     const int got = prepare(f, static_cast<unsigned>(ready.size()), d);
