@@ -1,0 +1,10 @@
+$ErrorActionPreference="Stop"
+$map=@{QueuePresent="QUEUE_PRESENT";FullGate="FULL_GATE";CollectReady="COLLECT_READY";DisplayPriority="DISPLAY_PRIORITY";RealPreflight="REAL_PREFLIGHT"}
+foreach($case in @("Base","All") + @($map.Keys)) {
+    $flags=@{}
+    & "$PSScriptRoot/../Test-DualGPU.ps1" -Executable "$PSHOME/pwsh.exe" -FgSync $case -Preview | ForEach-Object { $flags[$_.Name]=$_.Value }
+    $expected=@{NODIX_NR_MODEL="A";NODIX_NR_PASSES="3";NODIX_VIT_MODE="1";NODIX_RECEIVER_COPY_QUEUE="1";NODIX_REAL_FIFO="1";NODIX_NR_EDIT_CACHE="0";NODIX_TRIPLE_FG="1"}
+    foreach($key in $map.Keys){$expected["NODIX_FG_$($map[$key])"]=[string][int]($case -eq "All" -or $case -eq $key)}
+    foreach($key in $expected.Keys){if($flags[$key] -ne $expected[$key]){throw "$case mismatch $key"}}
+    Write-Host "$case OK"
+}

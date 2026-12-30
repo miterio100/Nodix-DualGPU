@@ -327,7 +327,7 @@ void main(uint3 id : SV_DispatchThreadID)
     return into;
 }
 
-bool SuperMotionFG_Dx12::CreateQueues(ID3D12Device* device)
+bool SuperMotionFG_Dx12::CreateQueues(ID3D12Device* device, bool dual)
 {
     if (_computeQueue != nullptr && _presentQueue != nullptr)
         return true;
@@ -336,7 +336,9 @@ bool SuperMotionFG_Dx12::CreateQueues(ID3D12Device* device)
 
     D3D12_COMMAND_QUEUE_DESC qDesc {};
     qDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    qDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+    char flag[2]{};
+    const bool preferDisplay = dual && GetEnvironmentVariableA("NODIX_FG_DISPLAY_PRIORITY", flag, sizeof(flag)) == 1 && flag[0] == '1';
+    qDesc.Priority = preferDisplay ? D3D12_COMMAND_QUEUE_PRIORITY_NORMAL : D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
 
     if (FAILED(device->CreateCommandQueue(&qDesc, IID_PPV_ARGS(&_computeQueue))))
     {
@@ -360,6 +362,9 @@ bool SuperMotionFG_Dx12::CreateQueues(ID3D12Device* device)
         }
     }
 
+    if (dual)
+        LOG_INFO("[DualGPU] displayPriority={} workPriority={} showPriority={}", preferDisplay,
+                 int(_computeQueue->GetDesc().Priority), int(_presentQueue->GetDesc().Priority));
     return true;
 }
 
@@ -481,7 +486,7 @@ bool SuperMotionFG_Dx12::CreateSwapchain1Internal(IDXGIFactory* factory, ID3D12C
         LOG_INFO("[DualGPU] 4090 LUID {:08X} -> 5080 LUID {:08X} (NR, FG, display)",
                  render.LowPart, secondary->GetAdapterLuid().LowPart);
     }
-    if (!CreateQueues(secondary ? secondary.Get() : device))
+    if (!CreateQueues(secondary ? secondary.Get() : device, secondary.Get() != nullptr))
     {
         device->Release();
         return false;

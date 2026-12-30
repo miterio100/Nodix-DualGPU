@@ -51,7 +51,7 @@ class SuperMotionFG_Dx12 : public virtual IFGFeature_Dx12
                               UINT width, UINT height);
     void ReleaseTaken();
 
-    bool CreateQueues(ID3D12Device* device);
+    bool CreateQueues(ID3D12Device* device, bool dual);
     void ReleaseQueues();
 
   protected:

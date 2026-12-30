@@ -23,10 +23,27 @@ param(
     [ValidateSet("Legacy","Fifo","Async")][string]$Presenter="Fifo",
     [ValidateSet("On","Off")][string]$EditCache="Off",
     [ValidateSet("Base","Reuse","Copy")][string]$VitProfile="Base",
+    [ValidateSet("Base","QueuePresent","FullGate","CollectReady","DisplayPriority","RealPreflight","All")]
+    [string[]]$FgSync,
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if ($FgSync) {
+    if ($FgSync.Count -gt 1 -and ($FgSync -contains "Base" -or $FgSync -contains "All")) { throw "Use Base or All alone." }
+    if ($Profile -notcontains "Copy" -or $Producer -or $Transport -or $ColorPath -or $PairPolicy -or $ReuseGuides -or $PSBoundParameters.ContainsKey("Profile")) {
+        throw "FgSync selects the entire receiver profile."
+    }
+    if (($PlanePath -and ($PlanePath.Count -ne 1 -or $PlanePath[0] -ne "Receiver")) -or
+        ($PSBoundParameters.ContainsKey("VitProfile") -and $VitProfile -ne "Reuse") -or
+        ($NrModel -and $NrModel -ne "A") -or ($NrPasses -and $NrPasses -ne 3) -or $Presenter -ne "Fifo") {
+        throw "FgSync requires Receiver, Reuse, model A, three passes and FIFO."
+    }
+    $PlanePath=@("Receiver")
+    $VitProfile="Reuse"
+    $NrModel="A"
+    $NrPasses=3
+}
 if ($VitProfile -ne "Base" -and $EditCache -eq "On") { throw "ViT requires EditCache Off." }
 if (!$PlanePath -and !$Producer -and !$Transport -and !$ColorPath -and !$PairPolicy -and !$PSBoundParameters.ContainsKey("Profile") -and !$ReuseGuides) {
     $PlanePath=@("Receiver")
@@ -161,6 +178,13 @@ $start.EnvironmentVariables["NODIX_REAL_FIFO"] = if ($Presenter -eq "Legacy") { 
 $start.EnvironmentVariables["NODIX_ASYNC_RESCUE"] = if ($Presenter -eq "Async") { "1" } else { "0" }
 if ($NrModel) { $start.EnvironmentVariables["NODIX_NR_MODEL"]=$NrModel.ToUpperInvariant() }
 if ($NrPasses) { $start.EnvironmentVariables["NODIX_NR_PASSES"]=[string]$NrPasses }
+if ($FgSync) {
+    $syncFlags = @{ QueuePresent="QUEUE_PRESENT"; FullGate="FULL_GATE"; CollectReady="COLLECT_READY"
+        DisplayPriority="DISPLAY_PRIORITY"; RealPreflight="REAL_PREFLIGHT" }
+    foreach ($key in $syncFlags.Keys) {
+        $start.EnvironmentVariables["NODIX_FG_$($syncFlags[$key])"] = if ($FgSync -contains "All" -or $FgSync -contains $key) { "1" } else { "0" }
+    }
+}
 if ($Preview) {
     $start.EnvironmentVariables.GetEnumerator() | Where-Object Key -Match '^(NODIX_|SM_|LF_PHASE$)' |
         Sort-Object Key | ForEach-Object { [pscustomobject]@{ Name=$_.Key; Value=$_.Value } }

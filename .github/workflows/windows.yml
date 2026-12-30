@@ -32,6 +32,9 @@ jobs:
             Get-PinnedLibrary "$base/$($lib.path)" $lib.path $lib.sha
           }
           Get-PinnedLibrary "https://raw.githubusercontent.com/NVIDIA/DLSS/a291cc7d2cc642a51566f3dfd5376f635cd1b284/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib" "OptiScaler/library/detours/nvsdk_ngx_d.lib" "6887933ffaadf9453a1b0dba25144438ee5e4567"
+      - name: Verify seven FG synchronization profiles
+        shell: pwsh
+        run: ./tests/fg-sync-profiles.ps1
       - name: Validate transport shaders
         shell: pwsh
         run: |

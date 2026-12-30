@@ -627,12 +627,15 @@ static bool FgDecisionAllows(FgSlot &slot)
     return allowed;
 }
 
-static bool FgRetireBank()
+static bool FgRetireBank(bool readyOnly = false)
 {
     const FgPending p = g_fg_pending;
     if (p.mark == 0) return true;
     const double from = LatencyNow();
-    if (!FgAwait(lfCore.timeline, p.mark, 30000)) return false;
+    if (readyOnly) {
+        const UINT64 completed = lfCore.timeline->GetCompletedValue();
+        if (completed == UINT64_MAX || completed < p.mark) return false;
+    } else if (!FgAwait(lfCore.timeline, p.mark, 30000)) return false;
     g_fg_pending = {};
     if (dualMeasuring) dualSample.fg += (LatencyNow() - from) * 1000.0;
     g_steady.fence_us += static_cast<unsigned>(std::clamp((LatencyNow() - from) * 1e6, 0.0, 1e6));
@@ -653,8 +656,14 @@ static bool FgRetireBank()
 }
 
 // Drain oldest first, including partially filled rings after reset.
-static bool FgCollect()
+static bool FgCollect(bool readyOnly = false)
 {
+    // On the producer thread the active bank is the oldest after advance().
+    // Leave spare banks in order. Synchronous decisions belong to the full drain.
+    if (readyOnly) {
+        if (!lfCore.timeline || !g_fg_pending.mark || g_fg_pending.evaluated) return false;
+        return FgRetireBank(true);
+    }
     if (!FgRetireBank()) return false;
     for (unsigned i=0; i<fgBanks.count; ++i)
     {
@@ -867,6 +876,26 @@ static void FgLimitPendingPairs()
                 return busy < c.limit;
             })) ++c.timeouts;
         c.waitMs += (LatencyNow() - start) * 1000.0;
+    }
+    // Back off only when every pair slot is occupied, even after the normal gate.
+    // A bounded wait lets reset / shutdown progress if the presenter stalls.
+    static const bool fullGate = DualFrameRelay::enabled("NODIX_FG_FULL_GATE");
+    if (fullGate && occupied == kFgPairSlots) {
+        auto room = [] {
+            if (g_fg.stop || g_fg.failed) return true;
+            for (const auto& s : g_fg.slots) if (!s.state) return true;
+            return false;
+        };
+        if (!room()) {
+            const double started = LatencyNow();
+            const bool woke = g_fg.roomAvailable.wait_for(lock, std::chrono::milliseconds(24), room);
+            static unsigned saturated = 0;
+            if (++saturated % 30 == 1)
+                Trace("[DualGPU] fullGate saturated=%u woke=%d",saturated,int(woke));
+            c.waitMs += (LatencyNow()-started)*1000.;
+            ++c.waits;
+            if (!woke) ++c.timeouts;
+        }
     }
     // React to sustained backlog, not a single late pair. Let a constrained
     // producer regain overlap only when queued pairs are young and intact.
@@ -1727,6 +1756,17 @@ static void FgPresenter()
         pace.cover_all = chosen->ad_on && chosen->interpolate;
         pace.useP95 = dualP95 && chosen->count == 1 && !chosen->ad_on;
         quick = chosen->interpolate && step > 0.0 && step < 0.0035 && !dumped;
+        // FIFO fixed 2x: same queue as DXGI, one outstanding pair at most.
+        // send() waits on the producer mark on GPU. held_pairs protects inputs
+        // and take() checks each allocator's own fence before reuse.
+        static const bool queuePresent = DualFrameRelay::enabled("NODIX_FG_QUEUE_PRESENT");
+        if (queuePresent && protectReal && !stamps && !dumping && !dumped &&
+            held_pairs.empty() && chosen->mark && lfCore.show_queue != lfCore.direct_queue) {
+            static unsigned queuedPairs = 0;
+            if (++queuedPairs % 120 == 1)
+                Trace("[DualGPU] queuePresent pairs=%u mark=%llu", queuedPairs, chosen->mark);
+            quick = true;
+        }
         // Use the existing queue-ordered Present path only for recovered
         // real frames. held_pairs owns their textures until the show fence.
         if (protectReal && realOnly && pairPolicy.asyncRescue && !stamps && !dumping &&

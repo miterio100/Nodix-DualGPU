@@ -4453,7 +4453,50 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     const bool profileRelay = _relay && PhasesOn();
     const double relayStart = profileRelay ? PhaseClock() : 0.0;
     if (_relay && FgRequested() && !g_opti_frame.reset)
+    {
+        static const bool collectReady = DualFrameRelay::enabled("NODIX_FG_COLLECT_READY");
+        static const bool preflight = DualFrameRelay::enabled("NODIX_FG_REAL_PREFLIGHT");
+        // Share one deadline with the pair gate rather than stacking timeouts.
+        const auto deadline = preflight ? std::chrono::steady_clock::now() + std::chrono::milliseconds(32)
+                                        : std::chrono::steady_clock::time_point{};
         FgLimitPendingPairs();
+        if ((collectReady || preflight) && g_fg.thread.joinable() && !g_fg.stop && !g_fg.failed)
+        {
+            static unsigned samples = 0, retired = 0, blocked = 0, exhausted = 0;
+            static double delay = 0;
+            // Only this thread takes new FgReal references from the pool.
+            // Wait before consuming receiver bandwidth or submitting NR work.
+            if (preflight)
+            {
+                std::unique_lock<std::mutex> lock(g_fg.mutex);
+                auto available = [] {
+                    if (g_fg.stop || g_fg.failed) return true;
+                    bool initialized = false;
+                    for (const auto& real : g_fg.reals) {
+                        if (!real) continue;
+                        initialized = true;
+                        if (real.use_count() == 1) return true;
+                    }
+                    return !initialized;
+                };
+                if (!available()) {
+                    const double from = LatencyNow();
+                    ++blocked;
+                    // Never skip Present or change the history on a timeout.
+                    if (!g_fg.roomAvailable.wait_until(lock, deadline, available))
+                        ++exhausted;
+                    delay += 1000.0 * (LatencyNow() - from);
+                }
+            }
+            if (collectReady && !g_fg.stop && !g_fg.failed && FgCollect(true)) ++retired;
+            if (++samples == 120) {
+                Trace("[DualGPU] FG preflight=%d blocked=%u exhausted=%u delayMs=%.3f collectReady=%d retired=%u",
+                      int(preflight),blocked,exhausted,delay,int(collectReady),retired);
+                samples = retired = blocked = exhausted = 0;
+                delay = 0;
+            }
+        }
+    }
     // Keep the gate in end-to-end latency, but separate from transfer time.
     const double transferStart = profileRelay ? PhaseClock() : 0.0;
     if (_relay && !_relay->transfer(_gameQueue, _computeQueue, _presentQueue, _buffers[completed],

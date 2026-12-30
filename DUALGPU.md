@@ -445,3 +445,24 @@ per mode in alternating order. Do not infer scanout or input latency from Presen
   monotonic selection. Restrict skipping to synthetic phases on this path.
 * n-alex-1 dual/dual-gpu b5f5524, host/dual.rs: queue-side waits and retirement
   before slot reuse. Use NODIX held_pairs for deferred show-fence retirement.
+
+### Receiver synchronization experiments
+
+Restart between profiles. Example for Darner (set the NR scale to 100% in the engine):
+
+    ./Test-DualGPU.ps1 -Executable 'C:\Grand Theft Auto VI\game\darner.exe' -GameArguments 'run game_scarlett_master.exe' -FgSync QueuePresent
+
+Use Base, one or more of the following names, or All. Add -Preview to inspect
+the child environment without launching. Profiles use FIFO, Receiver COPY,
+ViT Reuse, A x3, Edit Cache off. The five switches default to off.
+
+| -FgSync | Set to 1 | Behavior |
+|---|---|---|
+| QueuePresent | NODIX_FG_QUEUE_PRESENT | Queue eligible FIFO 2x draws behind the compute fence and retain the pair until the display fence completes. |
+| FullGate | NODIX_FG_FULL_GATE | When all six slots are occupied, allow up to 24 ms extra for a release. |
+| CollectReady | NODIX_FG_COLLECT_READY | Retire the next reusable completed asynchronous bank before transfer. Keep the mandatory drain for resets and busy banks. |
+| DisplayPriority | NODIX_FG_DISPLAY_PRIORITY | Request normal work and high display priority on the secondary device. Check actual priorities in the log. |
+| RealPreflight | NODIX_FG_REAL_PREFLIGHT | Check for a free real texture before transfer. Wait up to a shared 32 ms deadline including the pair gate, then resume normal handling. |
+
+Compare presented real and generated counts separately. Include stalls,
+noReal, noSlot, gate wait, preflight timeouts and the actual queue priorities.
