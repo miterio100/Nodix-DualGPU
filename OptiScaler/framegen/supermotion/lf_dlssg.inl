@@ -840,7 +840,10 @@ static void FgLimitPendingPairs()
     {
         ++c.waits;
         double seconds = std::clamp(c.period, 0.004, 0.022);
-        if (policy.dynamicGate) {
+        // On the relay path, wake around the presenter's next slot release
+        // instead of sleeping for a full cadence period. This keeps the
+        // producer's pending-pair gate aligned with the separate show queue.
+        if (policy.dynamicGate || lfRelay.on) {
             const double due = g_fg_present_due.load();
             const double lastFlip = g_fg_present_went.load();
             const double beat = c.period * 0.5;
@@ -2667,7 +2670,10 @@ static bool FgSplitWanted()
 }
 static void FgSplit()
 {
-    if (!FgSplitWanted()) return;
+    // The dual-GPU path presents on its own queue. Splitting generator
+    // evaluations only adds fence submissions on the compute queue, so keep
+    // a relay pair in one submission and let presentation overlap it.
+    if (!FgSplitWanted() || dualFgInput) return;
     CmdSubmit();
     CmdOpen();
 }

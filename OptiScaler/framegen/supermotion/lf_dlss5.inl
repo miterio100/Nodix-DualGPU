@@ -2171,8 +2171,14 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     // has a single mutable descriptor heap and must remain serialized.
     static const bool asyncNr = DualFrameRelay::enabled("NODIX_ASYNC_NR") || DualFrameRelay::enabled("NODIX_TRIPLE_NR");
     static const unsigned requestedBanks = dlss5::NrBanksWanted();
-    static const bool multi = DualFrameRelay::enabled("NODIX_ASYNC_MULTIPASS");
-    static const bool ping = DualFrameRelay::enabled("NODIX_NR_PINGPONG");
+    // Relay-mode NR owns banked targets on the worker adapter. Keep
+    // multipass NR on that queued path by default; the readiness checks below
+    // still fall back to serialization when inputs or feature banks are not
+    // safe for overlap.
+    static const bool multi = lfRelay.on || DualFrameRelay::enabled("NODIX_ASYNC_MULTIPASS");
+    // Alternate the output targets in relay mode so additional NR passes
+    // avoid copying the scratch image back after every evaluation.
+    static const bool ping = lfRelay.on || DualFrameRelay::enabled("NODIX_NR_PINGPONG");
     static const bool profileNr = DualFrameRelay::enabled("NODIX_NR_PASS_TIMING");
     const bool multiReady = nr && !sr && !small_nr && passes >= 2 && passes <= 4 &&
         dlss5::g.scratch && dlss5::g.extras[passes-2];
