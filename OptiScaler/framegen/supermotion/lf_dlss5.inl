@@ -2223,7 +2223,9 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     static const bool profileNr = DualFrameRelay::enabled("NODIX_NR_PASS_TIMING") || DualFrameRelay::enabled("NODIX_NR_CADENCE");
     const bool multiReady = nr && !sr && !small_nr && passes >= 2 && passes <= 4 &&
         dlss5::g.scratch && dlss5::g.extras[passes-2];
-    auto* scaled = multiReady && lfRelay.on && nativeMotion && !preset && passes==3 &&
+    // dualNrMotion is supplied only by the in-process DualFrameRelay.
+    // lfRelay.on describes a different hop (presentation to another monitor GPU).
+    auto* scaled = multiReady && ping && nativeMotion && !preset && passes==3 &&
         g_dlss5_depth.tex && !g_dlss5_depth_refused && !dlss5::EditCache::enabled()
         ? dlss5::SelectScaleProfile(nw,nh) : nullptr;
     if (!scaled && dlss5::currentScaleProfile) dlss5::currentScaleProfile->reset=true;
