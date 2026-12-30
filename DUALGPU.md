@@ -310,3 +310,24 @@ RG16F motion and R32F depth, widths divisible by four and no extra HUD/UI
 lanes. Other layouts and unsupported pipelines use the original path.
 Keep timings and visual checks separate. Extra compute passes and local
 buffers can outweigh traffic savings. Revert with -Transport Control.
+
+## RTX 4090 color transport experiment
+
+Use Test-DualGPU.ps1 -Executable <path> -ColorPath Base -Preview to inspect the child environment.
+Remove -Preview to launch. Run Base, Native, CopyColor, SplitColor, Early, Timing and All separately.
+A list such as Native,Timing enables only those switches. The INI must have [DlssNr]
+Preset=1, Passes=2, WorkingScale=1.0 and [SuperMotion] QueueTarget=0. The runner keeps
+hysteresis, COPY, triple NR/FG/luma, Z16, MV24, direct color and disables guide reuse.
+
+| Profile | Process flag (1 enables) | Effect |
+| --- | --- | --- |
+| Native | NODIX_NATIVE_COLOR | Copy native padded rows into the wire buffer without color shader dispatches. |
+| CopyColor | NODIX_COLOR_COPY | Export the snapshot via COPY and import straight from shared memory. |
+| SplitColor | NODIX_SPLIT_COLOR | Separate shared allocation and fence so the receiver can import color before guides finish. |
+| Early | NODIX_EARLY_COLOR | Submit a private color snapshot before packing the guides. |
+| Timing | NODIX_PROFILE_COPY | Timestamp color, guides and their gap. Compare calibrated COPY intervals with SR/RR. |
+
+Each transport option includes the native-row layout it needs. All combines them without duplicate copies.
+The original path remains for RGB compression, unsupported formats, missing guides or COPY disabled.
+Timing alone splits the original COPY command at the color boundary for measurement. It can add overhead.
+Check the active byte counts in the log. Matched windows measure concurrency, not time saved.

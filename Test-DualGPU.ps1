@@ -14,6 +14,8 @@ param(
     [string]$ReuseGuides,
     [ValidateSet("Base","Hysteresis","Grace","NextReady","PreserveReal","DynamicGate","All")]
     [string[]]$PairPolicy,
+    [ValidateSet("Base","Native","CopyColor","SplitColor","Early","Timing","All")]
+    [string[]]$ColorPath,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
@@ -24,6 +26,13 @@ if ($Profile.Count -gt 1 -and ($Profile -contains "Base" -or $Profile -contains 
 }
 if (($TripleNR -or $TripleFG) -and $Profile -notcontains "All" -and $Profile -notcontains "Copy") {
     throw "Use Copy or All for the triple buffering profiles."
+}
+if ($ColorPath) {
+    if ($PairPolicy) { throw "ColorPath uses Hysteresis. Omit PairPolicy." }
+    if ($ColorPath.Count -gt 1 -and ($ColorPath -contains "Base" -or $ColorPath -contains "All")) {
+        throw "Use Base or All alone."
+    }
+    $PairPolicy = @("Hysteresis")
 }
 if ($PairPolicy) {
     if ($Producer -or $Transport -or $ReuseGuides -or $PSBoundParameters.ContainsKey('Profile')) {
@@ -105,6 +114,14 @@ if ($PairPolicy) {
     foreach ($key in $common.Keys) { $start.EnvironmentVariables[$key] = [string]$common[$key] }
 }
 Write-Host "Triple NR=$($TripleNR.IsPresent) FG=$($TripleFG.IsPresent)"
+if ($ColorPath) {
+    $paths = @{ Native="NODIX_NATIVE_COLOR"; CopyColor="NODIX_COLOR_COPY"
+        SplitColor="NODIX_SPLIT_COLOR"; Early="NODIX_EARLY_COLOR"; Timing="NODIX_PROFILE_COPY" }
+    foreach ($key in $paths.Keys) {
+        $active = $ColorPath -contains "All" -or $ColorPath -contains $key
+        $start.EnvironmentVariables[$paths[$key]] = if ($active) { "1" } else { "0" }
+    }
+}
 if ($Preview) {
     $start.EnvironmentVariables.GetEnumerator() | Where-Object Key -Match '^(NODIX_|SM_|LF_PHASE$)' |
         Sort-Object Key | ForEach-Object { [pscustomobject]@{ Name=$_.Key; Value=$_.Value } }

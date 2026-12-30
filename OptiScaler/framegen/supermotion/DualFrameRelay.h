@@ -44,21 +44,28 @@ class DualFrameRelay
     };
     RelayTimeline clockStats;
     Wire4090 codec;
-    struct Slot
+    struct Storage {
+        Ptr<ID3D12Heap> heaps[2];
+        Ptr<Texture> buffer[2], packed;
+        UINT64 capacity=0;
+    };
+    struct Slot : Storage
     {
+        Storage color;
+        Commands snapshot, exportColor, importColor;
+        bool timedParts=false;
         Wire4090::Slot wire;
         Ptr<Texture> motion;
         Ptr<ID3D12DescriptorHeap> views;
         Commands send, receive, copy, convert;
         Ptr<Texture> zTemp, mvTemp;
         Ptr<ID3D12DescriptorHeap> zViews;
-        Ptr<Texture> packed, ticks;
+        Ptr<Texture> ticks;
         Ptr<ID3D12QueryHeap> queries, copyQueries;
         Ptr<Texture> copyTicks;
         bool hadConversion=false;
-        Ptr<ID3D12Heap> heaps[2];
-        Ptr<Texture> buffer[2], local[Channels], source[Channels];
-        UINT64 capacity = 0, mark = 0;
+        Ptr<Texture> local[Channels], source[Channels];
+        UINT64 mark = 0;
     } slots[Count];
     Ptr<ID3D12Device> game, neural;
     Ptr<ID3D12Fence> ready, opened, consumed;
@@ -69,8 +76,12 @@ class DualFrameRelay
     unsigned samples = 0;
     double packMs = 0, depthMs=0, renderGap=0, exportMs=0;
     UINT64 previousEnd=0, copyRate=0;
+    double colorMs=0, guideMs=0, copyGap=0;
+    unsigned partsN=0;
     unsigned depthN=0, gapN=0, copyN=0;
     bool asyncCopy = false;
+    bool nativeColor=false, directCopy=false, splitColor=false, earlyColor=false, profile=false;
+    Ptr<ID3D12Fence> snapshotDone, colorReady, colorOpened;
     // Read only after the receiver retired this slot. No CPU query wait.
     bool prepareTiming(Slot& s, ID3D12CommandQueue* producer)
     {
@@ -85,7 +96,7 @@ class DualFrameRelay
             d.Height=d.DepthOrArraySize=d.MipLevels=d.SampleDesc.Count=1;
             d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             if (copyRate) {
-                auto cq=q; cq.Count=2; cq.Type=D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP;
+                auto cq=q; cq.Count=4; d.Width=32; cq.Type=D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP;
                 if (FAILED(game->CreateQueryHeap(&cq,IID_PPV_ARGS(&s.copyQueries))) ||
                     FAILED(game->CreateCommittedResource(&h,D3D12_HEAP_FLAG_NONE,&d,
                         D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&s.copyTicks)))) {
@@ -117,18 +128,31 @@ class DualFrameRelay
             ++samples;
         }
         s.ticks->Unmap(0,&none);
-        clockStats.lastA=0;
+        clockStats.lastA=clockStats.holeA=clockStats.holeB=0;
+        read.End=s.timedParts?32:16;
         if (s.copyQueries && SUCCEEDED(s.copyTicks->Map(0,&read,&p))) {
             const auto* stamps=static_cast<const UINT64*>(p);
             if (stamps[1]>=stamps[0]) {
                 clockStats.lastA=stamps[0]; clockStats.lastB=stamps[1];
                 exportMs+=1000.0*double(stamps[1]-stamps[0])/copyRate;
+                if (s.timedParts && stamps[0]<=stamps[2] && stamps[2]<=stamps[3] && stamps[3]<=stamps[1]) {
+                    const double ms=1000.0/copyRate;
+                    colorMs+=(stamps[2]-stamps[0])*ms;
+                    guideMs+=(stamps[1]-stamps[3])*ms;
+                    copyGap+=(stamps[3]-stamps[2])*ms;
+                    clockStats.holeA=stamps[2]; clockStats.holeB=stamps[3];
+                    ++partsN;
+                }
                 ++copyN;
             }
             s.copyTicks->Unmap(0,&none);
         }
         if (samples>=120) {
             clockStats.report();
+            if (partsN) {
+                LOG_INFO("[DualGPU] COPY ms color={} guides={} gap={} n={}",colorMs/partsN,guideMs/partsN,copyGap/partsN,partsN);
+                colorMs=guideMs=copyGap=0; partsN=0;
+            }
             if (timing) LOG_INFO("[DualGPU] 4090 ms between sends (render incl RR + idle)={} send={} depth inside send={} n={} COPY={} n={} (-1 unavailable)",
                 gapN?renderGap/gapN:-1.0,packMs/samples,depthN?depthMs/depthN:-1.0,depthN,copyN?exportMs/copyN:-1.0,copyN);
             renderGap=depthMs=exportMs=0; gapN=depthN=copyN=0;
@@ -257,7 +281,8 @@ void main(uint3 p:SV_DispatchThreadID) {
         constexpr auto pred=D3D12_RESOURCE_STATE_PREDICATION;
         auto* a=s.wire.encoded.Get(); auto* b=s.wire.received.Get(); auto* c=s.wire.decoded.Get();
         transition(out,s.packed.Get(),dst,read);
-        transition(out,a,common,write);
+        const bool inEncoded=f.colorBytes && !f.early && !f.directRead;
+        transition(out,a,inEncoded?dst:common,write);
         codec.encoder.run(out,s.packed.Get(),a,f,true);
         // The header predicate is nonzero only for a nonuniform high byte.
         // Predication is on DIRECT. COPY transfers just the fixed prefix.
@@ -270,7 +295,8 @@ void main(uint3 p:SV_DispatchThreadID) {
             out->CopyBufferRegion(s.wire.flag.Get(),0,a,0,16);
             transition(out,a,src,common);
         } else transition(out,a,write,common);
-        in->CopyBufferRegion(b,0,s.buffer[1].Get(),0,f.prefix);
+        const UINT start=(f.directRead || f.splitRead)?f.colorBytes:0;
+        in->CopyBufferRegion(b,start,s.buffer[1].Get(),start,f.prefix-start);
         if (f.extra) {
             transition(in,b,dst,pred);
             in->SetPredication(b,0,D3D12_PREDICATION_OP_EQUAL_ZERO);
@@ -293,7 +319,7 @@ void main(uint3 p:SV_DispatchThreadID) {
         CloseHandle(h);
         return ok;
     }
-    bool reserve(Slot& s, UINT64 size)
+    bool reserve(Storage& s, UINT64 size, bool local=true, bool shared=true)
     {
         if (s.capacity >= size) return true;
         s.capacity = 0;
@@ -302,17 +328,19 @@ void main(uint3 p:SV_DispatchThreadID) {
         h.SizeInBytes = (size + 65535) & ~UINT64(65535);
         h.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
         h.Flags = D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER; // Match the native show relay.
-        LOG_INFO("[DualGPU] Sharing {} bytes across adapters", h.SizeInBytes);
-        if (RELAY_FAILED(game->CreateHeap(&h,IID_PPV_ARGS(&s.heaps[0]))) || !share(s.heaps[0].Get(),s.heaps[1])) return false;
+        if (shared) {
+            LOG_INFO("[DualGPU] Sharing {} bytes across adapters", h.SizeInBytes);
+            if (RELAY_FAILED(game->CreateHeap(&h,IID_PPV_ARGS(&s.heaps[0]))) || !share(s.heaps[0].Get(),s.heaps[1])) return false;
+        }
         D3D12_RESOURCE_DESC d{};
         d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         d.Width = h.SizeInBytes; d.Height = d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
         d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
-        for (unsigned i=0; i<2; ++i)
+        if (shared) for (unsigned i=0; i<2; ++i)
             if (RELAY_FAILED((i ? neural : game)->CreatePlacedResource(s.heaps[i].Get(),0,&d,D3D12_RESOURCE_STATE_COMMON,
                                                               nullptr,IID_PPV_ARGS(&s.buffer[i])))) return false;
-        if (asyncCopy) {
+        if (asyncCopy && local) {
             D3D12_HEAP_PROPERTIES hp{}; hp.Type=D3D12_HEAP_TYPE_DEFAULT;
             d.Flags=directZ?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:D3D12_RESOURCE_FLAG_NONE;
             if (RELAY_FAILED(game->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,
@@ -452,8 +480,13 @@ public:
     bool init(ID3D12Device* src, ID3D12Device* dst)
     {
         game=src; neural=dst;
-        clockStats.pre=enabled("NODIX_PRE_DLSS");
-        clockStats.overlap=enabled("NODIX_QUEUE_OVERLAP");
+        profile=enabled("NODIX_PROFILE_COPY");
+        nativeColor=enabled("NODIX_NATIVE_COLOR");
+        directCopy=enabled("NODIX_COLOR_COPY");
+        splitColor=enabled("NODIX_SPLIT_COLOR");
+        earlyColor=enabled("NODIX_EARLY_COLOR");
+        clockStats.pre=profile || enabled("NODIX_PRE_DLSS");
+        clockStats.overlap=profile || enabled("NODIX_QUEUE_OVERLAP");
         timing=enabled("NODIX_4090_TIMING") || clockStats.pre || clockStats.overlap;
         cache=enabled("NODIX_LAYOUT_CACHE");
         directMV=enabled("NODIX_DIRECT_MV");
@@ -468,6 +501,11 @@ public:
                 SUCCEEDED(src->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&packedReady)));
             if (!asyncCopy) LOG_WARN("[DualGPU] COPY unavailable, using direct queue");
         }
+        if (asyncCopy && earlyColor && RELAY_FAILED(src->CreateFence(0,D3D12_FENCE_FLAG_NONE,
+                IID_PPV_ARGS(&snapshotDone)))) return false;
+        if (asyncCopy && splitColor && (RELAY_FAILED(src->CreateFence(0,
+                D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
+                IID_PPV_ARGS(&colorReady))) || !share(colorReady.Get(),colorOpened))) return false;
         if (asyncCopy && timing) {
             D3D12_FEATURE_DATA_D3D12_OPTIONS3 opt{};
             if (SUCCEEDED(src->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3,&opt,sizeof(opt))) &&
@@ -609,6 +647,24 @@ public:
             }
         }
         auto wire=codec.plan(s.wire,game.Get(),neural.Get(),total,fp);
+        // Offset zero is aligned on both adapters. Rebase the compressed guides
+        // after the padded color footprint. The RGB predicate header is absent.
+        if (wire.enabled && !codec.rgb && asyncCopy && (nativeColor || directCopy || splitColor || earlyColor)) {
+            const UINT64 start=fp[1].Offset;
+            const UINT64 end=start+(wire.prefix-wire.lanes[1].wire);
+            if (start && end<=total && end<=0xffffffffULL) {
+                wire.colorBytes=static_cast<UINT>(start);
+                wire.lanes[2].wire=wire.colorBytes+(wire.lanes[2].wire-wire.lanes[1].wire);
+                wire.lanes[1].wire=wire.colorBytes;
+                wire.prefix=static_cast<UINT>(end);
+                wire.directRead=directCopy;
+                wire.splitRead=splitColor;
+                wire.early=earlyColor;
+                if ((splitColor || earlyColor) && !reserve(s.color,start,earlyColor,splitColor)) return false;
+            }
+        }
+        if (seq%300==0) LOG_INFO("[DualGPU] nativeColor={} directCOPY={} split={} early={} profile={} colorBytes={} guideBytes={}",
+            nativeColor,wire.directRead,wire.splitRead,wire.early,profile,wire.colorBytes,wire.prefix-wire.colorBytes);
         wire.depthWritten=reuseGuides && data.relayDepth && wire.enabled && wire.lanes[2].mode==1;
         if (reuseGuides && (seq==0 || seq%300==0))
             LOG_INFO("[DualGPU] guide reuse: owned={} skipPresent={} fusedZ16={}",
@@ -625,7 +681,8 @@ public:
         const bool separate=convertZ && !data.relayBatch;
         if (separate && !s.convert.begin(game.Get(),lastError)) return false;
         auto* capture=separate?s.convert.list.Get():out;
-        if (rendered) capture->EndQuery(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
+        if (wire.early && !s.snapshot.begin(game.Get(),lastError)) return false;
+        if (rendered) (wire.early?s.snapshot.list.Get():capture)->EndQuery(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
         if (convertZ) {
             if (!depth(s,capture,states[2],fp[2],wire.depthWritten?&wire.lanes[2]:nullptr)) return false;
             if (!data.relayDepth) {
@@ -652,11 +709,20 @@ public:
             shared.pResource=asyncCopy ? s.packed.Get() : s.buffer[0].Get(); shared.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             shared.PlacedFootprint=fp[i];
             if (i!=2 || !data.relayDepth) {
-                transition(out,input[i],states[i],D3D12_RESOURCE_STATE_COPY_SOURCE);
-                out->CopyTextureRegion(&shared,0,0,0,&tex,nullptr);
-                transition(out,input[i],D3D12_RESOURCE_STATE_COPY_SOURCE,states[i]);
+                auto* list=out;
+                if (i==0 && wire.colorBytes) {
+                    if (wire.early) {
+                        list=s.snapshot.list.Get();
+                        shared.pResource=s.color.packed.Get();
+                    } else if (!wire.directRead) shared.pResource=s.wire.encoded.Get();
+                }
+                transition(list,input[i],states[i],D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list->CopyTextureRegion(&shared,0,0,0,&tex,nullptr);
+                transition(list,input[i],D3D12_RESOURCE_STATE_COPY_SOURCE,states[i]);
             }
         }
+        if (wire.early && RELAY_FAILED(s.snapshot.list->Close())) return false;
+        if (wire.splitRead && !s.importColor.begin(neural.Get(),lastError)) return false;
         if (wire.enabled) transport(s,wire,out,in);
         for (unsigned i=0;i<Channels;++i) {
             if (!input[i]) continue;
@@ -665,12 +731,26 @@ public:
             shared.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             shared.PlacedFootprint=fp[i];
             shared.pResource=wire.enabled?s.wire.decoded.Get():s.buffer[1].Get();
+            auto* receive=in;
+            if (i==0 && wire.colorBytes) {
+                if (wire.splitRead) {
+                    receive=s.importColor.list.Get();
+                    if (!wire.directRead)
+                        receive->CopyBufferRegion(s.wire.received.Get(),0,s.color.buffer[1].Get(),0,wire.colorBytes);
+                }
+                shared.pResource=wire.directRead?(wire.splitRead?s.color.buffer[1].Get():s.buffer[1].Get()):s.wire.received.Get();
+                if (wire.splitRead && !wire.directRead)
+                    transition(receive,shared.pResource,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                if (!wire.directRead && !wire.splitRead)
+                    transition(receive,shared.pResource,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            }
             tex.pResource=s.local[i].Get();
             const auto rest=i ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COMMON;
-            transition(in,tex.pResource,rest,D3D12_RESOURCE_STATE_COPY_DEST);
-            in->CopyTextureRegion(&tex,0,0,0,&shared,nullptr);
-            transition(in,tex.pResource,D3D12_RESOURCE_STATE_COPY_DEST,rest);
+            transition(receive,tex.pResource,rest,D3D12_RESOURCE_STATE_COPY_DEST);
+            receive->CopyTextureRegion(&tex,0,0,0,&shared,nullptr);
+            transition(receive,tex.pResource,D3D12_RESOURCE_STATE_COPY_DEST,rest);
         }
+        if (wire.splitRead && RELAY_FAILED(s.importColor.list->Close())) return false;
         nrMotion=nullptr;
         if (!motion(s,data)) return false;
         if (rendered) {
@@ -682,17 +762,50 @@ public:
         // private snapshot. Buffers decay to COMMON between submissions.
         if (asyncCopy) {
             if (!s.copy.begin(game.Get(),lastError,D3D12_COMMAND_LIST_TYPE_COPY)) return false;
-            if (s.copyQueries) s.copy.list->EndQuery(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
-            s.copy.list->CopyBufferRegion(s.buffer[0].Get(),0,wire.enabled?s.wire.encoded.Get():s.packed.Get(),
-                                          0,wire.enabled?wire.prefix:total);
+            const bool separateExport=wire.splitRead || wire.early;
+            if (separateExport && !s.exportColor.begin(game.Get(),lastError,D3D12_COMMAND_LIST_TYPE_COPY)) return false;
+            auto* first=separateExport?s.exportColor.list.Get():s.copy.list.Get();
+            if (s.copyQueries) first->EndQuery(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
+            // Native alone has a single contiguous export. Leave it as one
+            // hardware copy unless the timing profile needs the boundary.
+            const bool partition=separateExport || wire.directRead || (s.copyQueries && profile);
+            const UINT cut=wire.colorBytes?(partition?wire.colorBytes:0):
+                ((s.copyQueries && profile && wire.enabled && !wire.extra)?wire.lanes[1].wire:0);
+            s.timedParts=s.copyQueries && profile && cut;
+            if (cut != 0) {
+                auto* colorSrc=wire.early?s.color.packed.Get():(wire.directRead?s.packed.Get():s.wire.encoded.Get());
+                first->CopyBufferRegion(wire.splitRead?s.color.buffer[0].Get():s.buffer[0].Get(),0,
+                                        colorSrc,0,cut);
+                if (s.timedParts) first->EndQuery(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2);
+                if (separateExport && RELAY_FAILED(first->Close())) return false;
+                if (s.timedParts) s.copy.list->EndQuery(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,3);
+            }
+            s.copy.list->CopyBufferRegion(s.buffer[0].Get(),cut,wire.enabled?s.wire.encoded.Get():s.packed.Get(),
+                                          cut,(wire.enabled?wire.prefix:total)-cut);
             if (s.copyQueries) {
                 s.copy.list->EndQuery(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
-                s.copy.list->ResolveQueryData(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,s.copyTicks.Get(),0);
+                s.copy.list->ResolveQueryData(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,s.timedParts?4:2,s.copyTicks.Get(),0);
             }
             if (RELAY_FAILED(s.copy.list->Close())) return false;
         }
         ++seq;
         if (rendered && RELAY_FAILED(producer->Signal(rendered.Get(),seq))) return false;
+        // Each slot retires only after the receiver has consumed both stages.
+        // An early snapshot is private: COPY never touches the game's back buffer.
+        auto exportFirst=[&]() -> bool {
+            s.exportColor.run(copier.Get());
+            if (wire.splitRead) {
+                if (RELAY_FAILED(copier->Signal(colorReady.Get(),seq)) ||
+                    RELAY_FAILED(consumer->Wait(colorOpened.Get(),seq))) return false;
+                s.importColor.run(consumer);
+            }
+            return true;
+        };
+        if (wire.early) {
+            s.snapshot.run(producer);
+            if (RELAY_FAILED(producer->Signal(snapshotDone.Get(),seq)) ||
+                RELAY_FAILED(copier->Wait(snapshotDone.Get(),seq)) || !exportFirst()) return false;
+        }
         if (separate) s.convert.run(producer);
         s.send.run(producer);
         auto* sender=producer;
@@ -700,6 +813,7 @@ public:
             if (RELAY_FAILED(producer->Signal(packedReady.Get(),seq)) ||
                 RELAY_FAILED(copier->Wait(packedReady.Get(),seq))) return false;
             sender=copier.Get();
+            if (wire.splitRead && !wire.early && !exportFirst()) return false;
             s.copy.run(sender);
         }
         if (RELAY_FAILED(sender->Signal(ready.Get(),seq)) || RELAY_FAILED(consumer->Wait(opened.Get(),seq))) return false;
