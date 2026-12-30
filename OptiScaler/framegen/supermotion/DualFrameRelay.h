@@ -2,6 +2,8 @@
 // The game packs on DIRECT, optionally exports on COPY, then consumes on SuperMotion's
 // direct queue. No render-device pointers escape into the neural renderer.
 #pragma once
+#include <chrono>
+#include <cstring>
 #include <wrl/client.h>
 #include <d3dcompiler.h>
 #include "SuperMotionSwapChain.h"
@@ -50,8 +52,56 @@ class DualFrameRelay
         Ptr<Texture> buffer[2], packed;
         UINT64 capacity=0;
     };
+    static bool stages() {
+        static const bool active=enabled("NODIX_STAGE_TRACE");
+        return active;
+    }
+    static double traceClock() {
+        return stages()?std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count():0.;
+    }
+    struct Span {
+        Ptr<ID3D12QueryHeap> q;
+        Ptr<Texture> back;
+        UINT64 hz=0;
+        bool tried=false;
+        void start(ID3D12Device* dev, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list) {
+            if (!stages()) return;
+            if (!tried) {
+                tried=true;
+                D3D12_QUERY_HEAP_DESC desc{};
+                desc.Count=2; desc.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+                if(queue->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_COPY){
+                    D3D12_FEATURE_DATA_D3D12_OPTIONS3 opts{};
+                    if(FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3,&opts,sizeof(opts))) || !opts.CopyQueueTimestampQueriesSupported)return;
+                    desc.Type=D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP;
+                }
+                D3D12_HEAP_PROPERTIES hp{}; hp.Type=D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC d{}; d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+                d.Width=16; d.Height=d.DepthOrArraySize=d.MipLevels=d.SampleDesc.Count=1;
+                d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if(FAILED(queue->GetTimestampFrequency(&hz)) || !hz ||
+                    FAILED(dev->CreateQueryHeap(&desc,IID_PPV_ARGS(&q))) ||
+                    FAILED(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&back)))) return;
+            }
+            if(back) list->EndQuery(q.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
+        }
+        void end(ID3D12GraphicsCommandList* list){
+            if(!back)return;
+            list->EndQuery(q.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+            list->ResolveQueryData(q.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,back.Get(),0);
+        }
+        double read(){
+            UINT64* t=nullptr; D3D12_RANGE r{0,16},none{};
+            if(!back || FAILED(back->Map(0,&r,reinterpret_cast<void**>(&t))))return -1;
+            double ms=t[1]>=t[0]?1000.*(t[1]-t[0])/hz:-1.;
+            back->Unmap(0,&none);
+            return ms;
+        }
+    };
     struct Slot : Storage
     {
+        Span packTime,uploadTime,guideTime,colorTime,decodeTime;
+        bool traced=false;
         Storage color;
         Commands download, fetchColor, decode;
         Ptr<Texture> guideIn,guideOut,colorIn;
@@ -484,7 +534,10 @@ public:
     static bool enabled(const char* name)
     {
         char value[2]{};
-        return GetEnvironmentVariableA(name, value, sizeof(value)) == 1 && value[0] == '1';
+        const auto n=GetEnvironmentVariableA(name,value,sizeof(value));
+        if(!n && (!strcmp(name,"NODIX_RECEIVER_COPY_QUEUE") || !strcmp(name,"NODIX_COPY_QUEUE") ||
+                  !strcmp(name,"NODIX_WIRE_Z16") || !strcmp(name,"NODIX_WIRE_MV24"))) return true;
+        return n==1 && value[0]=='1';
     }
     Texture* nrMotion=nullptr;
     static bool drain(ID3D12CommandQueue* q, HRESULT& lastError)
@@ -609,7 +662,24 @@ public:
         Slot& prev=slots[(seq+Count-1)%Count];
         // Completion on the receiver implies the game list completed too. CPU
         // waits only on ring exhaustion. Local textures remain queue-ordered.
-        if (!complete(consumed.Get(),s.mark,lastError)) return false;
+        const UINT64 expectedConsumed = s.mark;
+        const UINT64 completedBeforeReuse = stages() && consumed ? consumed->GetCompletedValue() : 0;
+        const double slotWaitStart = traceClock();
+        if (!complete(consumed.Get(),s.mark,lastError)) {
+            LOG_ERROR("[DualGPU][stage] slot-retire failed seq={} slot={} fence={} completed={} hr=0x{:08X}",
+                      seq, unsigned(seq % Count), expectedConsumed, completedBeforeReuse, (UINT)lastError);
+            return false;
+        }
+        const double slotWaitMs = (traceClock() - slotWaitStart) * 1000.0;
+        if (slotWaitMs >= 0.25) {
+            LOG_INFO("[DualGPU][stage] slot-retire seq={} slot={} waitCpuMs={:.3f} fence={} completedBefore={} completedAfter={}",
+                     seq, unsigned(seq % Count), slotWaitMs, expectedConsumed, completedBeforeReuse,
+                     consumed ? consumed->GetCompletedValue() : 0);
+        }
+        if(s.traced){
+            LOG_INFO("[stage] frame={} slot={} consumed={} waitMs={} pack4090={} color4090={} guides5080={} color5080={} decode5080={}",s.mark,unsigned(seq%Count),completedBeforeReuse,slotWaitMs,s.packTime.read(),s.uploadTime.read(),s.guideTime.read(),s.colorTime.read(),s.decodeTime.read());
+            s.traced=false;
+        }
         if (!data.valid) data={};
         const bool convertZ=data.relayDepth || data.relayBatch;
         Texture* input[Channels]={color,data.velocity,data.depth,data.hudless,data.ui};
@@ -832,6 +902,7 @@ public:
             if (RELAY_FAILED(s.copy.list->Close())) return false;
         }
         ++seq;
+        const double submitStart = traceClock();
         if (rendered && RELAY_FAILED(producer->Signal(rendered.Get(),seq))) return false;
         // Each slot retires only after the receiver has consumed both stages.
         // An early snapshot is private: COPY never touches the game's back buffer.
@@ -860,6 +931,12 @@ public:
             s.copy.run(sender);
         }
         if (RELAY_FAILED(sender->Signal(ready.Get(),seq)) || RELAY_FAILED(consumer->Wait(opened.Get(),seq))) return false;
+        const double queueHandoffMs = (traceClock() - submitStart) * 1000.0;
+        if (queueHandoffMs >= 0.25) {
+            LOG_INFO("[DualGPU][stage] handoff-submit seq={} slot={} cpuMs={:.3f} producerQ={} senderQ={} consumerQ={} ready={} opened={}",
+                     seq, unsigned((seq - 1) % Count), queueHandoffMs, (void*)producer, (void*)sender,
+                     (void*)consumer, ready->GetCompletedValue(), opened->GetCompletedValue());
+        }
         s.receive.run(consumer);
         if (RELAY_FAILED(consumer->Signal(consumed.Get(),seq))) return false;
         s.mark=seq;

@@ -51,6 +51,7 @@
     }
     bool stage(PlaneExport& job,Texture* mv,Texture* z,UINT64 ticket) {
         auto& g=job.gpu;
+        if(stages() && job.upload) LOG_INFO("[stage] guides4090 upload={} packMs={} copyMs={} retired={} done={}",job.upload,g.packTime.read(),g.uploadTime.read(),job.retired,retirement()->GetCompletedValue());
         constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto src=D3D12_RESOURCE_STATE_COPY_SOURCE;
         constexpr auto dst=D3D12_RESOURCE_STATE_COPY_DEST;
@@ -84,6 +85,8 @@
         if (!g.send.begin(game.Get(),lastError) ||
             !g.copy.begin(game.Get(),lastError,D3D12_COMMAND_LIST_TYPE_COPY)) return false;
         auto* cmd=g.send.list.Get();
+        g.packTime.start(game.Get(),producerQueue,cmd);
+        g.uploadTime.start(game.Get(),copier.Get(),g.copy.list.Get());
         if (!depth(g,cmd,read,job.fp[1],&f.lanes[2])) return false;
         D3D12_TEXTURE_COPY_LOCATION to{},from{};
         to.pResource=g.packed.Get(); to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; to.PlacedFootprint=job.fp[0];
@@ -96,6 +99,8 @@
         codec.encoder.run(cmd,g.packed.Get(),g.wire.encoded.Get(),f,true);
         transition(cmd,g.wire.encoded.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         g.copy.list->CopyBufferRegion(g.buffer[0].Get(),0,g.wire.encoded.Get(),0,payload);
+        g.packTime.end(cmd);
+        g.uploadTime.end(g.copy.list.Get());
         if (RELAY_FAILED(cmd->Close()) || RELAY_FAILED(g.copy.list->Close())) return false;
         job.upload=++uploadId; job.ticket=ticket; job.retired=0;
         g.send.run(producerQueue);
@@ -160,6 +165,10 @@
         tex.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; tex.pResource=s.source[0].Get();
         buf.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; buf.PlacedFootprint=color; buf.pResource=s.packed.Get();
         auto* out=s.send.list.Get();
+        s.packTime.start(game.Get(),producerQueue,out);
+        s.uploadTime.start(game.Get(),copier.Get(),s.copy.list.Get());
+        s.guideTime.start(neural.Get(),down,s.download.list.Get());
+        if(receiver)s.colorTime.start(neural.Get(),down,s.fetchColor.list.Get());
         transition(out,tex.pResource,common,src);
         out->CopyTextureRegion(&buf,0,0,0,&tex,nullptr);
         transition(out,tex.pResource,src,common);
@@ -167,6 +176,11 @@
         s.download.list->CopyBufferRegion(s.guideIn.Get(),0,job->gpu.buffer[1].Get(),0,bytes);
         if (receiver) s.fetchColor.list->CopyBufferRegion(s.colorIn.Get(),0,s.buffer[1].Get(),0,colorBytes);
         auto* in=s.receive.list.Get();
+        s.packTime.end(out);
+        s.uploadTime.end(s.copy.list.Get());
+        s.guideTime.end(s.download.list.Get());
+        if(receiver)s.colorTime.end(s.fetchColor.list.Get());
+        s.decodeTime.start(neural.Get(),consumer,in);
         auto* decode=decodeEarly?s.decode.list.Get():in;
         auto readPlane=[](ID3D12GraphicsCommandList* list,Texture* from,Texture* to,
                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint,D3D12_RESOURCE_STATES rest) {
@@ -183,6 +197,8 @@
         codec.decoder.run(decode,s.guideIn.Get(),s.guideOut.Get(),job->layout,false);
         transition(decode,s.guideOut.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,src);
         for (int i=0;i<2;i++) readPlane(decode,s.guideOut.Get(),s.local[i+1].Get(),job->fp[i],read);
+        s.decodeTime.end(in);
+        s.traced=stages();
         nrMotion=nullptr;
         if (!motion(s,data) || RELAY_FAILED(out->Close()) || RELAY_FAILED(s.copy.list->Close()) ||
             RELAY_FAILED(s.download.list->Close()) || RELAY_FAILED(in->Close()) ||
@@ -200,6 +216,7 @@
         s.download.run(down);
         if (RELAY_FAILED(down->Signal(downloaded.Get(),seq))) return false;
         job->retired=seq;
+        if(stages()) LOG_INFO("[stage] frame={} upload={} ready={} downloaded={} receiver={}",seq,job->upload,ready->GetCompletedValue(),downloaded->GetCompletedValue(),bool(receiver));
         if (decodeEarly) {
             if (receiver && RELAY_FAILED(consumer->Wait(downloaded.Get(),seq))) return false;
             s.decode.run(consumer);

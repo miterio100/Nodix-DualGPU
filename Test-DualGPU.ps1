@@ -23,6 +23,11 @@ param(
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if (!$PlanePath -and !$Producer -and !$Transport -and !$ColorPath -and !$PairPolicy -and !$PSBoundParameters.ContainsKey("Profile") -and !$ReuseGuides) {
+    $PlanePath=@("Receiver")
+    if (!$NrModel) { $NrModel="A" }
+    if (!$NrPasses) { $NrPasses=3 }
+}
 $file = Get-Item -LiteralPath $Executable
 if ($file.Extension -ne ".exe") { throw "Specify the game executable." }
 if ($Profile.Count -gt 1 -and ($Profile -contains "Base" -or $Profile -contains "All")) {

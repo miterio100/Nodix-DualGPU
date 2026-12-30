@@ -1163,6 +1163,8 @@ static void FgPresenter()
     // itself - and the pair is waited for once, whole, before its pictures
     // are let go. Slower pairs keep the wait: there it is what makes a
     // frame's moment on the screen its own.
+    static const bool fenceTrace=DualFrameRelay::enabled("NODIX_FENCE_TRACE");
+    static const bool pressureTrace=DualFrameRelay::enabled("NODIX_PRESSURE_TRACE");
     bool quick = false;
     // The next allocator, free of the list it last held.
     auto take = [&]() {
@@ -1175,18 +1177,32 @@ static void FgPresenter()
         const HRESULT closed = list->Close();
         if (FAILED(closed)) { Trace("[dlssg] a drawing's list did not close (0x%08X)", (unsigned)closed); return false; }
         ID3D12CommandList *commands[] = {list.get()};
-        if (after_mark && lfCore.show_queue != lfCore.direct_queue) lfCore.show_queue->Wait(lfCore.timeline, after_mark);
+        if (after_mark && lfCore.show_queue != lfCore.direct_queue && FAILED(lfCore.show_queue->Wait(lfCore.timeline, after_mark))) {
+            Trace("[stage] show Wait failed mark=%llu",after_mark);
+            return false;
+        }
         XeAfter(lfCore.show_queue, after_taken);
         lfCore.show_queue->ExecuteCommandLists(1, commands);
         ++g_pieces[1];
         if (FAILED(lfCore.show_queue->Signal(fence.get(), ++value))) return false;
         SpoutAfter(lfCore.show_queue);
         alloc_mark[alloc_at] = value;
+        if(fenceTrace) Trace("[stage] pair=%llu allocator=%u showQ=%p computeQ=%p mark=%llu computeDone=%llu showFence=%llu showDone=%llu wait=%d",
+            trace_sequence,alloc_at,(void*)lfCore.show_queue,(void*)lfCore.direct_queue,after_mark,lfCore.timeline->GetCompletedValue(),value,fence->GetCompletedValue(),int(wait));
         if (!wait) return true;
+        const double fenceWaitStart = LatencyNow();
         if (SUCCEEDED(fence->SetEventOnCompletion(value, event)) &&
-            WaitForSingleObject(event, 10000) == WAIT_OBJECT_0 && fence->GetCompletedValue() >= value) return true;
-        Trace("[dlssg] a drawing was not done in two seconds (fence %llu of %llu; the card: 0x%08X)", fence->GetCompletedValue(), value,
-              (unsigned)lfCore.device->GetDeviceRemovedReason());
+            WaitForSingleObject(event, 10000) == WAIT_OBJECT_0 && fence->GetCompletedValue() >= value) {
+            const double fenceWaitMs = (LatencyNow() - fenceWaitStart) * 1000.0;
+            if (fenceTrace || fenceWaitMs >= 100.0)
+                Trace("[dlssg][stage] fence-retire slotAllocator=%u fence=%llu completed=%llu cpuWaitMs=%.3f",
+                      alloc_at, value, fence->GetCompletedValue(), fenceWaitMs);
+            return true;
+        }
+        Trace("[stage] failed pair=%llu mark=%llu computeDone=%llu",trace_sequence,after_mark,lfCore.timeline->GetCompletedValue());
+        Trace("[dlssg][stage] fence-timeout slotAllocator=%u fence=%llu completed=%llu budgetMs=10000 cpuWaitMs=%.3f queue=%p device=0x%08X",
+              alloc_at, value, fence->GetCompletedValue(), (LatencyNow() - fenceWaitStart) * 1000.0,
+              (void*)lfCore.show_queue, (unsigned)lfCore.device->GetDeviceRemovedReason());
         return false;
     };
     auto dump = [&](UINT64 sequence, unsigned index) {
@@ -1630,6 +1646,7 @@ static void FgPresenter()
                 chosen->state = 0;
                 chosen->real.reset(); chosen->before.reset();
                 ++pace.dropped;
+                if(pressureTrace) Trace("[stage] expired pair=%llu mark=%llu",chosen->sequence,chosen->mark);
                 ++dropped_pairs;
                 ++g_fg.pendingControl.late;
                 g_fg.roomAvailable.notify_one();
@@ -1643,6 +1660,7 @@ static void FgPresenter()
             realOnly = pairPolicy.preserveReal && chosen->asyncDecision && chosen->interpolate &&
                        chosen->count == 1 && !chosen->taken && !chosen->ad_on && pace.delay > 0.0 &&
                        LatencyNow() >= chosen->moment + pace.delay;
+            if(pressureTrace) Trace("[stage] selected pair=%llu mark=%llu waiting=%u ageMs=%.3f overdueMs=%.3f realOnly=%d",chosen->sequence,chosen->mark,unsigned(waiting),1000.*(LatencyNow()-chosen->ready_at),1000.*(LatencyNow()-chosen->moment-pace.delay),int(realOnly));
             chosen->state = 3;
         }
         if (g_fg_starved.exchange(false) && pace.delay > 0.0)

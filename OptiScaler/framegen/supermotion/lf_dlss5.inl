@@ -649,6 +649,7 @@ struct NrPassTimer
     ID3D12Resource *readback = nullptr;
     UINT64 hz = 0;
     UINT pending = 0;
+    UINT64 submittedMark = 0;
     bool unavailable = false;
 
     void release()
@@ -692,6 +693,12 @@ struct NrPassTimer
             if (SUCCEEDED(readback->Map(0, &range, &ptr)))
             {
                 const auto *ticks = static_cast<const UINT64 *>(ptr);
+                static const bool cadence=DualFrameRelay::enabled("NODIX_NR_CADENCE");
+                if(cadence && pending<=4) {
+                    const UINT64 endTick=ticks[2*pending-1];
+                    Trace("[stage] NR bank=%p mark=%llu done=%llu start=%llu end=%llu hz=%llu passes=%u",
+                          (void*)this,submittedMark,lfCore.timeline->GetCompletedValue(),ticks[0],endTick,hz,pending);
+                }
                 double ms[4]{};
                 for (UINT i = 0; i < pending; ++i)
                     ms[i] = double(ticks[2*i+1] - ticks[2*i]) * 1000.0 / double(hz);
@@ -2179,7 +2186,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     // Alternate the output targets in relay mode so additional NR passes
     // avoid copying the scratch image back after every evaluation.
     static const bool ping = lfRelay.on || DualFrameRelay::enabled("NODIX_NR_PINGPONG");
-    static const bool profileNr = DualFrameRelay::enabled("NODIX_NR_PASS_TIMING");
+    static const bool profileNr = DualFrameRelay::enabled("NODIX_NR_PASS_TIMING") || DualFrameRelay::enabled("NODIX_NR_CADENCE");
     const bool multiReady = nr && !sr && !small_nr && passes >= 2 && passes <= 4 &&
         dlss5::g.scratch && dlss5::g.extras[passes-2];
     const bool rotateNr = asyncNr && requestedBanks > 1 && nr && !sr && !small_nr && !wait_gpu &&
@@ -2617,6 +2624,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     const UINT64 fence = CmdSubmit();
     if (!fence) return false;
     dlss5::g.last_fence = fence;
+    dlss5::nrTimer.submittedMark = fence;
     dlss5::nrTimer.pending = timedPasses;
     if (!wait_gpu) return true;
     if (!AwaitMark(lfCore.timeline, fence, 10000)) return false;
