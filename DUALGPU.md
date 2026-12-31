@@ -172,7 +172,7 @@ set NODIX_NR_PASS_TIMING=1
 NR_PASSES accepts 1..4 and overrides [DlssNr] Passes for this process.
 Unset it for menu control. NR_BANKS accepts 1 (serialize), 2 or 3 and
 overrides the legacy triple NR selection. With asynchronous NR enabled,
-ASYNC_MULTIPASS allows rotation for 2..4 passes. PINGPONG independently
+ASYNC_MULTIPASS allows rotation for 2..6 eligible passes. PINGPONG independently
 removes intermediate copies by alternating two UAVs within a frame.
 Both switches and timing default off. Each extra multipass bank includes
 one additional scratch surface beyond the single-pass bank's textures.
@@ -598,15 +598,10 @@ Custom also supports -Pass1 90 -Pass2 80 -Pass3 80 with -NrOptions PerPass,Async
 ## Dual GPU presentation experiments
 
 Open **Super Motion (NODIX MFG) Settings** and expand **NODIX Dual GPU - NR & presentation**.
-Save Settings and restart the game for each run. Leave DLSS 5 enabled.
-With Use custom NR profile off, the launcher controls passes and scale.
-With it on, the saved profile overrides those launcher settings. The initial
-selection is 3 passes at 100/70/70. Two and three passes support separate
-percentages on each axis together with model A, depth, motion and Edit Cache off.
-At 3440x1440 the 70% passes use 2408x1008. Matching refinement sizes permit
-a single downscale and resolve. One or four to six passes share a single
-percentage. Extra passes may serialize. Inspect [NR-scale] for fallback to
-native resolution if a feature or a guide is unavailable.
+Leave DLSS 5 enabled. Set passes here overrides the launcher for count and
+scale. Apply now changes NR at a frame boundary. Save Settings persists the
+selection. Advanced experiments still require a restart. At 3440x1440 the
+100/70/70 preset uses 3440x1440 then 2408x1008 twice. See Gameplay below.
 
 Keep SR/RR and rendering on the 4090, NR/FG and presentation on the 5080.
 Use Receiver COPY, FIFO, Split, TwoPairs and fixed 2x. Run a baseline with all
@@ -641,7 +636,7 @@ Transfer Overlap enabled. The five new switches default to off.
 
 Use Test-DualGPU.ps1 -Executable <path> -PcieProfile Base -Preview to inspect
 the baseline. Replace Base with Direct, Fused, Early, Chunks, Schedule or All.
-Remove -Preview and supply the game arguments to run. Leave Use custom NR profile
+Remove -Preview and supply the game arguments to run. Leave Set passes here
 off for the scripted runs. All seven use Receiver COPY, Transfer Overlap, FIFO,
 Split, TwoPairs, ViT Reuse and model A at 100/70/70.
 
@@ -707,22 +702,31 @@ Zero activations can mean a path was already fast enough or ineligible. Compare
 real intervals, presentation latency, peak memory and output quality as well as
 the stage counters. A larger history may increase memory and in-flight work.
 
-## Live Gameplay and Photography profiles
+## Gameplay NR controls
 
-In the dual GPU Super Motion menu, use Live profile or Ctrl+Alt+P. Keep DLSS 5
-and the outer FG input route enabled. Switching drains outstanding work and
-can briefly pause presentation while new NGX features are created.
+Open Super Motion > NODIX Dual GPU - NR & presentation. Enable Set passes
+here and choose one to six passes. Apply now publishes one settings snapshot.
+Resource changes wait for the receiver fence. FG remains configured. A change
+that creates new NGX handles can hitch. The Live numbers show actual working
+sizes for accepted evaluations, including a fallback. Save Settings writes
+the profile to [NodixDual]. UseMenu=false preserves launcher pass controls.
 
-Gameplay starts first. The supplied INI selects model A, Transfer Overlap and
-100/70/70. UseMenu=false restores launcher pass overrides for scripted runs.
-Photography changes only the current session. It pauses internal frame generation
-and requests 1 to 6 full-resolution model A passes on the receiver, default 6.
-Keep faces adds a separate evaluation with different skin settings. Compare the
-mask preview against the scene. The mask estimates changes, not face identity.
-Check NR accepted, Look and Face pass in the menu to see what actually ran.
-Switch back to Gameplay to restore the configured path.
-
-The SDR adapter uses the Uplift meter and change-field functions with a compact
-edge-aware filter, post-composition exposure and a native split view. The slider
-shows the original pre-NR input on the left. It does not load ReShade FX, pause
-simulation, hide the HUD or reproduce the full Uplift HDR and pyramid pipeline.
+- Resolution=0 uses Pass1 through Pass6 (25 to 100 percent of each axis).
+- Resolution=1 keeps the manual first pass and matches later passes to the
+  render dimensions observed at a successful DLSS SR or DLSSD evaluation.
+- Resolution=2 matches all passes to those dimensions. The single pass uses
+  the regular NR scaler. With multiple passes, independent sizing needs model
+  A, native depth and motion and Edit Cache disabled. Without these the
+  regular NR path remains available. Pass timing covers at most four passes.
+- SR matching latches an even working size for the output. Apply again to
+  resample dynamic resolution. Only dimensions are shared. The receiver
+  still gets the reconstructed colour image. No extra DLSS SR evaluation
+  or pre-SR colour transfer is performed.
+- Look=0 bypasses the extra shader. Look=1 adapts the RenoDX luminance
+  ratio, hue and colour controls for SDR. Look=2 uses GITC change fields
+  and an edge-aware neighbourhood. Both compose before interpolation.
+  Exposure, the native NR split view and fine adjustments are session-only.
+  Neither composition implements HDR output or requires ReShade.
+- GitcStateBatch=true batches transitions. TransferOverlap=true preserves
+  overlap. The other four GITC experiments default to off. Explicit launcher
+  overrides still win for experiment switches.

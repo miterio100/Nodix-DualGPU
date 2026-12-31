@@ -60,9 +60,12 @@ The PTX and generated header include the copy kernel and build instructions.
 
 ## GITC-Uplift
 
-The Photo directory includes meter_cs.hlsl and the color_common, change_common,
+The NrLooks directory under Super Motion includes meter_cs.hlsl and the color_common, change_common,
 look_common and vk_common HLSL headers from
 [ghostinthecamera/GITC-Uplift](https://github.com/ghostinthecamera/GITC-Uplift/tree/82db9512097c50057676f134e1bbc45a002764ca).
 Copyright (c) 2026 Hussain Abdullah. MIT license in
-OptiScaler/framegen/supermotion/Photo/LICENSE and GITC-Uplift-LICENSE.txt in the package.
+OptiScaler/framegen/supermotion/NrLooks/LICENSE and GITC-Uplift-LICENSE.txt in the package.
+The SDR RenoDX option adapts the colour and bounded luminance composition described in
+[the pinned NODIX NR dependency](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/blob/6125a75b37f7e2a408e31934f4827e5660429203/OptiScaler/shaders/dlssnr/precompile/dlssnr.hlsl).
+It uses the original SDR signal as its own proxy and the GITC OkLab functions.
 The NODIX D3D12 integration and composition shader adapt this work.

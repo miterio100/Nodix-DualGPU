@@ -1,0 +1,46 @@
+#pragma once
+#include <atomic>
+#include <algorithm>
+#include <cstdint>
+#include <initializer_list>
+
+// Publish all six sizes, count and look in one operation. The UI never
+// manipulates live handles. Present consumes an edit at a frame boundary.
+namespace LiveNr {
+using Word = std::uint64_t;
+inline std::atomic<Word> pending{0}, applied{0}, input{0};
+inline std::atomic<unsigned> effective[6]{}, accepted{0}, activeLook{0};
+inline std::atomic<int> strength{100}, colour{100}, detail{100}, tone{100}, split{0}, exposure{0};
+inline std::atomic<bool> meter{false};
+inline unsigned pack(unsigned w,unsigned h) { return (h<<16)|w; }
+inline void observe(unsigned w,unsigned h,unsigned ow,unsigned oh) {
+    input.store(w>=64 && h>=64 && w<=ow && h<=oh && ow<=65535 && oh<=65535
+        ? Word(pack(w,h)) | (Word(pack(ow,oh))<<32) : 0);
+}
+struct Settings {
+    Word bits;
+    bool menu() const { return (bits & 8)!=0; }
+    unsigned count() const { return unsigned(bits & 7); }
+    unsigned look() const { return unsigned((bits>>4)&3); }
+    unsigned resolution() const { return unsigned((bits>>6)&3); }
+    unsigned pct(unsigned i) const { return unsigned((bits>>(8+i*7))&127); }
+};
+inline Settings current() { return {applied.load()}; }
+template<class C> inline Word snapshot(C* c) {
+    Word b=std::clamp(c->DualPasses.value_or_default(),1,6);
+    if(c->DualUseMenu.value_or_default()) b|=8;
+    b|=Word(std::clamp(c->DualLook.value_or_default(),0,2))<<4;
+    b|=Word(std::clamp(c->DualResolution.value_or_default(),0,2))<<6;
+    unsigned i=0;
+    for(auto* v:{&c->DualPass1,&c->DualPass2,&c->DualPass3,&c->DualPass4,&c->DualPass5,&c->DualPass6}) {
+        b|=Word(std::clamp(v->value_or_default(),25,100))<<(8+7*i);
+        ++i;
+    }
+    return b;
+}
+inline void resetStatus() {
+    accepted=0;
+    activeLook=0;
+    for(auto& size:effective) size=0;
+}
+}

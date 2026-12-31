@@ -1,7 +1,7 @@
 #include <pch.h>
 #include "SuperMotionSwapChain.h"
 #include "DualFrameRelay.h"
-#include "Photo/Control.h"
+#include "NrLooks/Control.h"
 #include <vit/NodixVit.h>
 void InstallPlaneSubmissionHook(ID3D12Device* device);
 #include "SuperMotionFG_Dx12.h"
@@ -3478,12 +3478,6 @@ static void SyncDlss5ForEngine(Config* cfg)
 
     Dlss5SetDll(found.c_str());
     smOpt.upscaler.store(7);
-    if (NodixPhoto::active.load()) {
-        smOpt.dlss5_model.store(0);
-        smOpt.dlss5_scale.store(100);
-        smOpt.dlss5_passes.store(std::clamp(NodixPhoto::passes.load(),1,6));
-        return;
-    }
     static const int nrModelOverride=[]() -> int {
         char v[4]{};
         if (GetEnvironmentVariableA("NODIX_NR_MODEL",v,sizeof(v))!=1) return -1;
@@ -3500,12 +3494,12 @@ static void SyncDlss5ForEngine(Config* cfg)
         return GetEnvironmentVariableA("NODIX_NR_PASSES", v, sizeof(v)) == 1 &&
             v[0] >= '1' && v[0] <= '4' ? v[0] - '0' : 0;
     }();
-    const auto& dual = DualStartup();
-    if (dual.menu) {
-        smOpt.dlss5_passes.store(dual.passes);
-        const bool perPass = dual.separateScales() && smOpt.dlss5_model.load()==0 &&
+    const auto dual = LiveNr::current();
+    if (dual.menu()) {
+        smOpt.dlss5_passes.store(int(dual.count()));
+        const bool perPass = dual.count() >= 2 && smOpt.dlss5_model.load()==0 &&
                              !dlss5::EditCache::enabled();
-        smOpt.dlss5_scale.store(perPass ? 100 : dual.first);
+        smOpt.dlss5_scale.store(perPass ? 100 : int(dual.pct(0)));
         return;
     }
     smOpt.dlss5_passes.store(nrPassOverride ? nrPassOverride :
@@ -3526,7 +3520,7 @@ void SuperMotionFG_Dx12::SyncOptionsFromConfig()
     // OptiScaler's FG switch alone (menu slider, FG hotkey, "Default = follow the game"). [SuperMotion] Enabled in
     // the ini is no longer a second switch: with both, the hotkey turned FG on while Super Motion stayed off.
     const bool enabled = cfg->IsFGEnabled();
-    smOpt.mfg.store(enabled && !NodixPhoto::active.load() ? 1 : 0);
+    smOpt.mfg.store(enabled ? 1 : 0);
 
     // Engine selection:
     // 0 = SMFG 1.3 (Fluid Motion)
@@ -3825,7 +3819,7 @@ SuperMotionSwapChain::SuperMotionSwapChain(IDXGISwapChain1* real, ID3D12Device* 
 
 SuperMotionSwapChain::~SuperMotionSwapChain()
 {
-    if (_relay) { _relay->detachPlanes(); NodixPhoto::active=false; }
+    if (_relay) { _relay->detachPlanes(); LiveNr::resetStatus(); LiveNr::input=0; LiveNr::applied=0; LiveNr::pending=0; }
     DrainAllQueues();
     ShutdownSuperMotionEngine();
     delete _relay;
@@ -4382,29 +4376,30 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         return _real->Present(0, DXGI_PRESENT_TEST);
 
     bool profileChanged=false;
-    if (_relay && _engineReady) {
-        static bool held=false;
-        const bool shortcut=GetForegroundWindow()==_hwnd && (GetAsyncKeyState(VK_CONTROL)&0x8000) &&
-                            (GetAsyncKeyState(VK_MENU)&0x8000) && (GetAsyncKeyState('P')&0x8000);
-        if (shortcut && !held) NodixPhoto::requested.store(!NodixPhoto::requested.load());
-        held=shortcut;
-        const bool next=NodixPhoto::requested.load() && Config::Instance()->DlssNrEnabled.value_or_default();
-        profileChanged=next!=NodixPhoto::active.load();
-        if (profileChanged) {
-            // Stop the asynchronous presenter before ordinary presentations
-            // start. Leave the outer FG input path and relay running.
-            if (dlss5::g.last_fence && !dlss5::AcquireNrFrame(false))
+    if (_relay) {
+        const auto previous=LiveNr::applied.load();
+        auto next=LiveNr::pending.exchange(0);
+        if (!previous && !next) next=LiveNr::snapshot(Config::Instance());
+        if (next) {
+            const LiveNr::Settings chosen{next};
+            if (previous && dlss5::g.last_fence && !dlss5::AcquireNrFrame(false)) {
+                LiveNr::Word empty=0;
+                LiveNr::pending.compare_exchange_strong(empty,next);
                 return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-            if (next && g_fg.thread.joinable()) CloseFgResources();
-            CmdDrain();
-            dlss5::ClearPhotography();
-            dlss5::g.finish_hist_valid=false;
-            dlss5::editCache.valid=false;
-            NodixPhoto::facesActive=false;
-            NodixPhoto::lookActive=false;
-            NodixPhoto::accepted=0;
-            NodixPhoto::active=next;
-            LOG_INFO("[Photography] profile={} receiver=5080 FG={}",next?"Photography":"Gameplay",next?"paused":"configured");
+            }
+            if (previous) {
+                dlss5::ClearScaleProfiles();
+                if (!chosen.look()) dlss5::ClearNrLook();
+                dlss5::g.finish_hist_valid=false;
+                dlss5::editCache.valid=false;
+                NodixVit::Clear();
+            }
+            LiveNr::resetStatus();
+            LiveNr::applied=next;
+            profileChanged=true;
+            LOG_INFO("[NodixDual] Gameplay menu={} passes={} resolution={} look={} manual={}/{}/{}/{}/{}/{}",
+                     chosen.menu(),chosen.count(),chosen.resolution(),chosen.look(),
+                     chosen.pct(0),chosen.pct(1),chosen.pct(2),chosen.pct(3),chosen.pct(4),chosen.pct(5));
         }
     }
     SuperMotionFG_Dx12::SyncOptionsFromConfig();
@@ -4820,11 +4815,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         dualNrMotion = _relay ? _relay->nrMotion : nullptr;
         if (profileRelay) dualSample.preNr = PhaseClock();
         const bool nrOk = Dlss5Run(g_inproc_pipe, restart, false, !generating);
-        if (!nrOk && NodixPhoto::active.load()) {
-            NodixPhoto::lookActive=false;
-            NodixPhoto::facesActive=false;
-            NodixPhoto::accepted=0;
-        }
+        if (!nrOk && _relay) LiveNr::resetStatus();
         if (profileRelay) dualSample.postNr = PhaseClock();
         dualNrMotion = nullptr;
         if (_relay && (g_inproc_real_count % 300 == 0 || (!nrOk && g_inproc_real_count % 60 == 0)))

@@ -1,4 +1,4 @@
-// Included inside dlss5. Keep the first evaluation and relay guides native.
+// Included inside dlss5. Only neural colour changes resolution. Keep relay guides native.
 struct ScaleConfig {
     bool perPass, axes, overlap, protectEdges, cache;
     UINT percent[2], vertical[2];
@@ -10,15 +10,11 @@ struct ScaleConfig {
         return p >= 25 && p <= 100 ? UINT(p) : fallback;
     }
 };
-static const ScaleConfig& ScaleOptions() {
-    const auto& dual=DualStartup();
-    if (dual.menu) {
-        // Use the same percentage for both axes. Uniform mode uses the
-        // ordinary NR scaler, without allocating per-pass profiles.
-        static const ScaleConfig custom{dual.separateScales(), false, true, true, true,
-            {UINT(dual.second), UINT(dual.third)}, {100,100}};
-        return custom;
-    }
+static ScaleConfig ScaleOptions() {
+    const auto dual=LiveNr::current();
+    if (dual.menu())
+        return ScaleConfig{dual.count()>=2,false,true,true,true,
+            {dual.pct(1),dual.pct(2)}, {100,100}};
     static const ScaleConfig cfg{
         DualFrameRelay::enabled("NODIX_NR_PER_PASS"),
         DualFrameRelay::enabled("NODIX_NR_ASYMMETRIC"),
@@ -74,7 +70,7 @@ static void ScaleResolve(UINT pass, ID3D12Resource* anchor, ID3D12Resource* inpu
         Trace("[NR-scale] depth guard=%d guide=%ux%u format=%u",int(guard),zw,zh,UINT(z.Format));
     }
     const UINT stride=lfCore.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    const UINT offset=(lfCore.ring_slot*3+pass)*5*stride;
+    const UINT offset=(lfCore.ring_slot*kMaxPasses+pass)*5*stride;
     auto cpu=scaleHeap->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr+=offset;
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};

@@ -1,6 +1,6 @@
 #include "pch.h"
 #include "menu_common.h"
-#include "../framegen/supermotion/Photo/Control.h"
+#include "../framegen/supermotion/NrLooks/Control.h"
 #include "PresentRateMeter.h"
 #include <inputs/FG/XeFG_Inputs_Dx12.h>
 
@@ -5600,72 +5600,94 @@ static void DrawNodixDualSettings(Config* config)
 {
     if (ImGui::CollapsingHeader("NODIX Dual GPU - NR & presentation"))
     {
-        if (config->DualGpu5080.value_or_default()) {
-            ImGui::PushID("NodixProfiles");
-            ImGui::SeparatorText("Live profile   Ctrl+Alt+P");
-            const bool chosen=NodixPhoto::requested.load();
-            if (ImGui::RadioButton("Gameplay",!chosen)) NodixPhoto::requested=false;
-            ImGui::SameLine();
-            if (ImGui::RadioButton("Photography",chosen)) NodixPhoto::requested=true;
-            if (!config->DlssNrEnabled.value_or_default())
-                ImGui::TextWrapped("Enable DLSS 5 to use Photography. Keep the FG input route enabled.");
-            else if (chosen!=NodixPhoto::active.load())
-                ImGui::TextDisabled("Switch pending on the receiver");
-            if (chosen) {
-                ImGui::TextWrapped("Model A at 100%% on the receiver. FG paused. Changing passes may pause the game while NR loads. Photo controls last for this session.");
-                auto slider=[](const char* label, std::atomic<int>& item,int lo,int hi) {
-                    int n=item.load();
-                    if(ImGui::SliderInt(label,&n,lo,hi,"%d",ImGuiSliderFlags_AlwaysClamp)) item=n;
-                };
-                auto check=[](const char* label,std::atomic<bool>& item) {
-                    bool b=item.load();
-                    if(ImGui::Checkbox(label,&b)) item=b;
-                };
-                int n=NodixPhoto::passes.load()-1;
-                if (ImGui::Combo("Full-resolution passes",&n,"1\0" "2\0" "3\0" "4\0" "5\0" "6\0")) NodixPhoto::passes=n+1;
-                ImGui::Text("NR accepted %d / %d   Look %s   Face pass %s", NodixPhoto::accepted.load(),
-                    NodixPhoto::passes.load(),NodixPhoto::lookActive.load()?"on":"off",
-                    NodixPhoto::facesActive.load()?"on":"off");
-                check("Keep faces (+1 NR evaluation)",NodixPhoto::keep);
-                ImGui::BeginDisabled(!NodixPhoto::keep.load());
-                check("Show face mask",NodixPhoto::preview);
-                slider("Protected skin structure (%)",NodixPhoto::skin,0,100);
-                slider("Mask threshold (8-bit)",NodixPhoto::threshold,1,32);
-                ImGui::EndDisabled();
-                check("Auto exposure",NodixPhoto::meter);
-                slider("Exposure (1/100 EV)",NodixPhoto::exposure,-200,200);
-                slider("Look strength (%)",NodixPhoto::strength,0,150);
-                slider("Colour (%)",NodixPhoto::colour,0,150);
-                slider("Detail (%)",NodixPhoto::detail,0,150);
-                slider("Tone (%)",NodixPhoto::tone,0,150);
-                slider("Original on left (%)",NodixPhoto::split,0,100);
-            } else ImGui::TextDisabled("Gameplay uses the saved NR and FG settings.");
-            ImGui::PopID();
+        if (!config->DualGpu5080.value_or_default()) {
+            ImGui::TextWrapped("Enable DualGPU and restart before editing receiver passes.");
+            return;
         }
-        ImGui::SeparatorText("Startup settings");
-        ImGui::TextWrapped("Save the INI and restart the game to apply. Enable DLSS 5 below. "
-                           "The custom profile overrides launcher passes and resolution.");
         auto toggle = [](const char* label, auto& setting) {
             bool value = setting.value_or_default();
             if (ImGui::Checkbox(label, &value)) setting = value;
         };
-        toggle("Use custom NR profile", config->DualUseMenu);
+        ImGui::PushID("GameplayNR");
+        ImGui::SeparatorText("Gameplay  /  DLSS 5 on RTX 5080");
+        if (!config->DlssNrEnabled.value_or_default())
+            ImGui::TextWrapped("Enable DLSS 5 to run NR. Frame generation stays under Super Motion control.");
+        toggle("Set passes here (override launcher)",config->DualUseMenu);
         ImGui::BeginDisabled(!config->DualUseMenu.value_or_default());
-        int count = std::clamp(config->DualPasses.value_or_default(), 1, 6);
-        if (ImGui::SliderInt("NR passes##dual", &count, 1, 6, "x%d", ImGuiSliderFlags_AlwaysClamp))
-            config->DualPasses = count;
-        auto resolution = [](const char* label, auto& setting) {
-            int pct = std::clamp(setting.value_or_default(), 25, 100);
-            if (ImGui::SliderInt(label, &pct, 25, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp))
-                setting = pct;
-        };
-        const bool individual = count == 2 || count == 3;
-        resolution(individual ? "Pass 1##dual" : "All passes##dual", config->DualPass1);
-        if (individual) resolution("Pass 2##dual", config->DualPass2);
-        if (count == 3) resolution("Pass 3##dual", config->DualPass3);
-        ImGui::TextWrapped("Separate resolutions require model A, motion, depth and Edit Cache off. "
-                           "1 or 4-6 passes use a common resolution.");
+        int count=std::clamp(config->DualPasses.value_or_default(),1,6);
+        int resolution=std::clamp(config->DualResolution.value_or_default(),0,2);
+        if (ImGui::Button("100 / 70 / 70")) {
+            config->DualPasses=count=3;
+            config->DualPass1=100;
+            config->DualPass2=70;
+            config->DualPass3=70;
+            config->DualResolution=resolution=0;
+        }
+        ImGui::SameLine();
+        CustomOptional<int>* sizes[] = { &config->DualPass1,&config->DualPass2,&config->DualPass3,
+                          &config->DualPass4,&config->DualPass5,&config->DualPass6 };
+        if (ImGui::Button("All 100%")) {
+            for (auto* size:sizes) *size=100;
+            config->DualResolution=resolution=0;
+        }
+        if (ImGui::SliderInt("Passes",&count,1,6,"%d",ImGuiSliderFlags_AlwaysClamp))
+            config->DualPasses=count;
+        const char* modes[]={"Manual per pass","SR input after pass 1","SR input on every pass"};
+        if (ImGui::Combo("Resolution",&resolution,modes,3)) config->DualResolution=resolution;
+        const auto input=LiveNr::input.load();
+        if (input) ImGui::TextDisabled("4090 SR/RR  %u x %u  ->  %u x %u",
+            unsigned(input&65535),unsigned((input>>16)&65535),unsigned((input>>32)&65535),unsigned(input>>48));
+        else if (resolution) ImGui::TextWrapped("Waiting for SR/RR dimensions. The image sent to the receiver remains full size.");
+        for (int i=0;i<count;++i) {
+            ImGui::PushID(i);
+            const bool follow=resolution==2 || (resolution==1 && i>0);
+            ImGui::Text("Pass %d",i+1);
+            ImGui::SameLine();
+            if (follow) ImGui::TextDisabled("SR/RR input size");
+            else {
+                int pct=std::clamp(sizes[i]->value_or_default(),25,100);
+                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x*0.52f);
+                if (ImGui::SliderInt("##resolution",&pct,25,100,"%d%%",ImGuiSliderFlags_AlwaysClamp))
+                    *sizes[i]=pct;
+            }
+            const auto actual=LiveNr::effective[i].load();
+            if (actual) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("Live %u x %u",actual&65535u,actual>>16);
+            }
+            ImGui::PopID();
+        }
+        ImGui::TextWrapped("Independent sizes need model A, motion, depth and Edit Cache off. SR input uses dimensions only. Apply again to sample a changed size.");
         ImGui::EndDisabled();
+        ImGui::SeparatorText("Colour after NR  /  SDR");
+        int look=std::clamp(config->DualLook.value_or_default(),0,2);
+        const char* looks[]={"Native (no extra shader)","RenoDX - NODIX luminance and colour","GITC - tone and detail"};
+        if (ImGui::Combo("Composition",&look,looks,3)) config->DualLook=look;
+        if (ImGui::Button("Apply now")) LiveNr::pending.store(LiveNr::snapshot(config));
+        ImGui::SameLine();
+        if (LiveNr::pending.load()) ImGui::TextDisabled("Applying...");
+        else if (LiveNr::snapshot(config)!=LiveNr::applied.load()) ImGui::TextDisabled("Unapplied edits");
+        else ImGui::TextDisabled("Accepted %u  /  %s",LiveNr::accepted.load(),looks[LiveNr::activeLook.load()]);
+        ImGui::TextWrapped("Changing NR sizes can briefly stall. Save the INI to keep passes, resolution and composition.");
+        if (look) {
+            auto slider=[](const char* label, std::atomic<int>& item,int lo,int hi) {
+                int n=item.load();
+                if(ImGui::SliderInt(label,&n,lo,hi,"%d",ImGuiSliderFlags_AlwaysClamp)) item=n;
+            };
+            ImGui::TextDisabled("Live adjustments (this session)");
+            slider("Strength (%)",LiveNr::strength,0,150);
+            slider("Colour (%)",LiveNr::colour,0,100);
+            if (look==2) {
+                slider("Tone (%)",LiveNr::tone,0,150);
+                slider("Detail (%)",LiveNr::detail,0,150);
+            }
+            bool meter=LiveNr::meter.load();
+            if (ImGui::Checkbox("Auto exposure",&meter)) LiveNr::meter=meter;
+            slider("Exposure (1/100 EV)",LiveNr::exposure,-200,200);
+            slider("Native NR on left (%)",LiveNr::split,0,100);
+        }
+        ImGui::PopID();
+        if (!ImGui::TreeNode("Advanced experiments (restart required)")) return;
         ImGui::SeparatorText("Presentation experiments");
         toggle("Adaptive Gate##dual", config->DualAdaptiveGate);
         toggle("Deferred Present##dual", config->DualDeferredPresent);
@@ -5690,6 +5712,7 @@ static void DrawNodixDualSettings(Config* config)
         toggle("Retire on last reader##dual", config->DualGitcLastReader);
         toggle("Batch NR transitions##dual", config->DualGitcStateBatch);
         ImGui::TextWrapped("Launcher flags for individual experiments take priority over these checkboxes.");
+        ImGui::TreePop();
     }
 }
 

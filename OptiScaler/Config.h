@@ -464,12 +464,14 @@ class Config
     CustomOptional<bool> DualGitcGroupPasses { false };
     CustomOptional<bool> DualGitcReuseScratch { false };
     CustomOptional<bool> DualGitcLastReader { false };
-    CustomOptional<bool> DualGitcStateBatch { false };
+    CustomOptional<bool> DualGitcStateBatch { true };
     CustomOptional<bool> DualUseMenu { false };
     CustomOptional<int> DualPasses { 3 };
     CustomOptional<int> DualPass1 { 100 };
     CustomOptional<int> DualPass2 { 70 };
     CustomOptional<int> DualPass3 { 70 };
+    CustomOptional<int> DualPass4 { 70 }, DualPass5 { 70 }, DualPass6 { 70 };
+    CustomOptional<int> DualLook { 0 }, DualResolution { 0 };
 
     // Manual white-point divisor for the HDR-to-model encode.
     CustomOptional<float> DlssNrWhitePointScale { 1.0f };

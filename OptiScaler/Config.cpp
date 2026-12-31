@@ -502,6 +502,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             DualPass1.set_from_config(readInt("NodixDual", "Pass1"));
             DualPass2.set_from_config(readInt("NodixDual", "Pass2"));
             DualPass3.set_from_config(readInt("NodixDual", "Pass3"));
+            DualResolution.set_from_config(readInt("NodixDual", "Resolution"));
+            DualLook.set_from_config(readInt("NodixDual", "Look"));
+            DualPass6.set_from_config(readInt("NodixDual", "Pass6"));
+            DualPass5.set_from_config(readInt("NodixDual", "Pass5"));
+            DualPass4.set_from_config(readInt("NodixDual", "Pass4"));
             DlssNrWhitePointScale.set_from_config(readFloat("DlssNr", "WhitePointScale"));
             DlssNrReplaceDetailStrength.set_from_config(readFloat("DlssNr", "ReplaceDetailStrength"));
             DlssNrResidualConfidenceSensitivity.set_from_config(readFloat("DlssNr", "ResidualConfidenceSensitivity"));
@@ -2029,6 +2034,11 @@ bool Config::SaveIni()
         ini.SetValue("NodixDual", "Pass1", GetIntValue(Instance()->DualPass1.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Pass2", GetIntValue(Instance()->DualPass2.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Pass3", GetIntValue(Instance()->DualPass3.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Resolution", GetIntValue(Instance()->DualResolution.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Look", GetIntValue(Instance()->DualLook.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Pass6", GetIntValue(Instance()->DualPass6.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Pass5", GetIntValue(Instance()->DualPass5.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Pass4", GetIntValue(Instance()->DualPass4.value_for_config()).c_str());
         ini.SetValue("DlssNr", "ReplaceDetailStrength",
                      GetFloatValue(Instance()->DlssNrReplaceDetailStrength.value_for_config()).c_str());
         ini.SetValue("DlssNr", "ResidualConfidenceSensitivity",

@@ -2,8 +2,8 @@
 #include <Config.h>
 #include <algorithm>
 
-// Freeze the experiment for the resource lifetime. Menu edits are for the
-// next launch. An explicit 0 or 1 overrides a saved switch for one run.
+// Startup switches are fixed for the resource lifetime. The logged initial
+// NR values are superseded by LiveNr on the presentation thread.
 struct NodixDualProfile {
     bool gate, deferPresent, retire, decision, overlap;
     bool directGuide, fuseGuide, earlyGuide, chunks, schedulePcie;
@@ -11,7 +11,6 @@ struct NodixDualProfile {
     bool motionRing, groupPasses, reuseScratch, lastReader, stateBatch;
     bool menu;
     int passes, first, second, third;
-    bool separateScales() const { return menu && (passes == 2 || passes == 3); }
 };
 
 inline const NodixDualProfile& DualStartup()

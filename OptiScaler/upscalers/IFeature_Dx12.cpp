@@ -1,4 +1,5 @@
 #include <pch.h>
+#include "../framegen/supermotion/NrLooks/Control.h"
 #include "../framegen/supermotion/InputProbe.h"
 
 #include <functional>
@@ -395,6 +396,10 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     auto evalResult = EvaluateInternal(InCommandList, InParameters);
     if (Config::Instance()->DualGpu5080.value_or_default())
     {
+        if (evalResult && (upscaler == Upscaler::DLSS || upscaler == Upscaler::DLSSD))
+            LiveNr::observe(RenderWidth(), RenderHeight(), DisplayWidth(), DisplayHeight());
+        else
+            LiveNr::input.store(0);
         static thread_local unsigned localFrames[2]{};
         if ((localFrames[rayReconstruction ? 1 : 0]++ % 300) == 0)
             LOG_INFO("[DualGPU] Local {} LUID={:08X} success={}", rayReconstruction ? "RR" : "SR",
