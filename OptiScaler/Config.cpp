@@ -508,6 +508,8 @@ bool Config::Reload(std::filesystem::path iniPath)
             DualPass2.set_from_config(readInt("NodixDual", "Pass2"));
             DualPass3.set_from_config(readInt("NodixDual", "Pass3"));
             DualLocalSr.set_from_config(readInt("NodixDual", "LocalSr"));
+            DualFp16.set_from_config(readBool("NodixDual", "Fp16"));
+            DualCurve.set_from_config(readInt("NodixDual", "Curve"));
             DualResolution.set_from_config(readInt("NodixDual", "Resolution"));
             DualLook.set_from_config(readInt("NodixDual", "Look"));
             DualPass6.set_from_config(readInt("NodixDual", "Pass6"));
@@ -2041,6 +2043,8 @@ bool Config::SaveIni()
         ini.SetValue("NodixDual", "Pass2", GetIntValue(Instance()->DualPass2.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Pass3", GetIntValue(Instance()->DualPass3.value_for_config()).c_str());
         ini.SetValue("NodixDual", "LocalSr", GetIntValue(Instance()->DualLocalSr.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Fp16", GetBoolValue(Instance()->DualFp16.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "Curve", GetIntValue(Instance()->DualCurve.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Resolution", GetIntValue(Instance()->DualResolution.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Look", GetIntValue(Instance()->DualLook.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Pass6", GetIntValue(Instance()->DualPass6.value_for_config()).c_str());

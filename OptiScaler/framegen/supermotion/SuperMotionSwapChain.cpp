@@ -4420,6 +4420,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
                 NodixVit::Clear();
             }
             LiveNr::resetStatus();
+            LiveNr::rejectedCurve=0;
             LiveNr::applied=next;
             profileChanged=true;
             LOG_INFO("[NodixDual] Gameplay menu={} passes={} resolution={} look={} localSr={} manual={}/{}/{}/{}/{}/{}",

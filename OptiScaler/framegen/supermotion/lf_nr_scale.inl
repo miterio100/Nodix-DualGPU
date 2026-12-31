@@ -73,7 +73,7 @@ static void ScaleResolve(UINT pass, ID3D12Resource* anchor, ID3D12Resource* inpu
     ID3D12Resource* output, ID3D12Resource* target, ID3D12Resource* depth, UINT zw, UINT zh, bool residual=false,
     bool original=false, float jx=0.f, float jy=0.f)
 {
-    const auto fmt=DXGI_FORMAT_R8G8B8A8_UNORM;
+    const auto fmt=anchor->GetDesc().Format;
     const auto z=depth ? depth->GetDesc() : D3D12_RESOURCE_DESC{};
     const bool guard=(residual || ScaleOptions().protectEdges) && zw && zh && zw<=z.Width && zh<=z.Height &&
         (z.Format==DXGI_FORMAT_R32_FLOAT || z.Format==DXGI_FORMAT_R16_FLOAT) &&

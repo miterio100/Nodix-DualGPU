@@ -539,6 +539,7 @@ void CSMain(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint3 id : SV_
 
 struct State
 {
+    UINT modelCurve=0;
     // Runtime loaded from user's selected nvngx_dlssnr.dll
     HMODULE module = nullptr;
     NrInitFn init_ext = nullptr;
@@ -569,7 +570,7 @@ struct State
 
     // Dedicated nw x nh motion field + still settle (independent of pipe.motion)
     ID3D12DescriptorHeap *mv_heap = nullptr; // 9 descriptors
-    ID3D12Resource *mv_prev = nullptr;       // nw x nh, R8G8B8A8_UNORM, NPSR at rest
+    ID3D12Resource *mv_prev = nullptr;       // nw x nh, ModelFormat(), NPSR at rest
     ID3D12Resource *mv_pyramid = nullptr;    // UNORDERED_ACCESS at rest
     ID3D12Resource *mv_fields = nullptr;     // UNORDERED_ACCESS at rest
     ID3D12Resource *mv_tex = nullptr;        // nw x nh, R16G16_FLOAT, NPSR at rest
@@ -634,6 +635,7 @@ struct State
     UINT logged_co_nw = 0, logged_co_nh = 0;
 };
 static State g;
+static DXGI_FORMAT ModelFormat() { return g.modelCurve ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM; }
 
 static ID3D12Resource *MakeTex(UINT w, UINT hgt, DXGI_FORMAT fmt, bool uav, D3D12_RESOURCE_STATES initial)
 {
@@ -777,8 +779,8 @@ struct NrSpare
     {
         if (disabled) return false;
         if (params) return true;
-        const auto fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-        source = MakeTex(g.pic_w, g.pic_h, fmt, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        const auto fmt = ModelFormat();
+        source = MakeTex(g.pic_w, g.pic_h, fmt, g.modelCurve!=0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         result = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         raw = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (g.created_passes > 1) {
@@ -1297,7 +1299,7 @@ static bool EnsureMotionTargets(UINT nw, UINT nh)
     while (side(ew, levels + 1) >= 16 && side(eh, levels + 1) >= 16) ++levels;
     const UINT aw = ew + (ew + 1) / 2, band = eh + 16;
 
-    g.mv_prev       = MakeTex(nw, nh, DXGI_FORMAT_R8G8B8A8_UNORM, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g.mv_prev       = MakeTex(nw, nh, ModelFormat(), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     g.mv_pyramid    = MakeTex(aw, 2 * band, DXGI_FORMAT_R32_UINT, true,  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     g.mv_fields     = MakeTex(aw, 4 * band, DXGI_FORMAT_R32_UINT, true,  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     g.mv_tex        = MakeTex(nw, nh, DXGI_FORMAT_R16G16_FLOAT,   true,  D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1368,16 +1370,24 @@ static bool EnsureMotionTargets(UINT nw, UINT nh)
 
 // (make_features false: the targets and the motion only - an old game's frame enlarged by an upscaler, DLSS 5 off)
 static bool EnsurePipelineAndFeatures(UINT pic_w, UINT pic_h, UINT nw, UINT nh, UINT preset, UINT passes,
-                                      bool make_features = true)
+                                      bool make_features = true, UINT curve=0)
 {
     if (!EnsureShaders()) return false;
-    const bool size_changed = (g.pic_w != pic_w || g.pic_h != pic_h || g.nw != nw || g.nh != nh);
-    const bool need_features = make_features && (!g.feature || g.created_nw != nw || g.created_nh != nh ||
+    const bool changedCurve=curve!=g.modelCurve;
+    const bool size_changed = changedCurve || !g.source_copy || !g.result || !g.raw ||
+        ((nw!=pic_w || nh!=pic_h) && (!g.net_in || !g.net_out)) || (g.pic_w != pic_w || g.pic_h != pic_h || g.nw != nw || g.nh != nh);
+    const bool need_features = make_features && (changedCurve || !g.feature || g.created_nw != nw || g.created_nh != nh ||
                                 g.created_preset != preset || g.created_passes != passes);
     if (size_changed || need_features)
     {
         if (!AcquireNrFrame(false)) return false;
         CmdDrain();
+        if (changedCurve) {
+            ClearScaleProfiles();
+            ClearNrLook();
+            g.modelCurve=curve;
+            Trace("[NR-FP16] switching curve=%u format=%u",curve,UINT(ModelFormat()));
+        }
         ClearLocalSr();
         editCache.clear();
         spareNr.release();
@@ -1395,15 +1405,15 @@ static bool EnsurePipelineAndFeatures(UINT pic_w, UINT pic_h, UINT nw, UINT nh, 
         CloseDenoiseTargets();
         CloseMotionTargets();
 
-        g.source_copy = MakeTex(pic_w, pic_h, DXGI_FORMAT_R8G8B8A8_UNORM, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        g.result      = MakeTex(pic_w, pic_h, DXGI_FORMAT_R8G8B8A8_UNORM, true,  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        g.raw         = MakeTex(pic_w, pic_h, DXGI_FORMAT_R8G8B8A8_UNORM, true,  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        g.source_copy = MakeTex(pic_w, pic_h, ModelFormat(), g.modelCurve!=0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        g.result      = MakeTex(pic_w, pic_h, ModelFormat(), true,  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        g.raw         = MakeTex(pic_w, pic_h, ModelFormat(), true,  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (!g.source_copy || !g.result || !g.raw) return false;
 
         if (nw != pic_w || nh != pic_h)
         {
-            g.net_in  = MakeTex(nw, nh, DXGI_FORMAT_R8G8B8A8_UNORM, true, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            g.net_out = MakeTex(nw, nh, DXGI_FORMAT_R8G8B8A8_UNORM, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            g.net_in  = MakeTex(nw, nh, ModelFormat(), true, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            g.net_out = MakeTex(nw, nh, ModelFormat(), true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             if (!g.net_in || !g.net_out) return false;
         }
         g.pic_w = pic_w; g.pic_h = pic_h;
@@ -1414,7 +1424,7 @@ static bool EnsurePipelineAndFeatures(UINT pic_w, UINT pic_h, UINT nw, UINT nh, 
     if (!EnsureMotionTargets(nw, nh)) return false;
 
     if (passes > 1 && !g.scratch)
-        g.scratch = MakeTex(nw, nh, DXGI_FORMAT_R8G8B8A8_UNORM, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        g.scratch = MakeTex(nw, nh, ModelFormat(), true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     if (need_features)
     {
@@ -1443,7 +1453,7 @@ static bool EnsureDenoiseTargets(UINT w, UINT hgt)
     CloseDenoiseTargets();
     for (auto &r : g.dn_ring)
     {
-        r = MakeTex(w, hgt, DXGI_FORMAT_R8G8B8A8_UNORM, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        r = MakeTex(w, hgt, ModelFormat(), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (!r) { CloseDenoiseTargets(); return false; }
     }
     g.dn_w = w; g.dn_h = hgt;
@@ -1469,9 +1479,9 @@ static bool EnsureFinishTargets(UINT w, UINT hgt)
     if (g.finish_tmp && g.finish_hist[0] && g.finish_hist[1] && g.finish_w == w && g.finish_h == hgt) return true;
     for (ID3D12Resource **r : { &g.finish_tmp, &g.finish_hist[0], &g.finish_hist[1] })
         if (*r) { (*r)->Release(); *r = nullptr; }
-    g.finish_tmp     = MakeTex(w, hgt, DXGI_FORMAT_R8G8B8A8_UNORM, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    g.finish_hist[0] = MakeTex(w, hgt, DXGI_FORMAT_R8G8B8A8_UNORM, true,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    g.finish_hist[1] = MakeTex(w, hgt, DXGI_FORMAT_R8G8B8A8_UNORM, true,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g.finish_tmp     = MakeTex(w, hgt, ModelFormat(), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g.finish_hist[0] = MakeTex(w, hgt, ModelFormat(), true,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g.finish_hist[1] = MakeTex(w, hgt, ModelFormat(), true,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (!g.finish_tmp || !g.finish_hist[0] || !g.finish_hist[1]) return false;
     g.finish_w = w; g.finish_h = hgt;
     g.finish_ping = 0; g.finish_hist_valid = false;
@@ -1487,7 +1497,7 @@ static void BindMotionCur(ID3D12Resource *cur)
     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sd.Texture2D.MipLevels = 1;
-    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.Format = ModelFormat();
     lfCore.device->CreateShaderResourceView(g.mv_prev, &sd, cpu); cpu.ptr += stride;
     lfCore.device->CreateShaderResourceView(cur, &sd, cpu); cpu.ptr += stride;
     sd.Format = DXGI_FORMAT_R16G16_FLOAT;
@@ -1581,7 +1591,7 @@ static void RecordMotionSettle(ID3D12Resource *nr_color, bool reset)
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.Texture2D.MipLevels = 1;
-        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.Format = ModelFormat();
         lfCore.device->CreateShaderResourceView(nr_color, &sd, cpu); cpu.ptr += stride;
         sd.Format = DXGI_FORMAT_R32_FLOAT;
         lfCore.device->CreateShaderResourceView(g.settle_luma[1 - set], &sd, cpu); cpu.ptr += stride;
@@ -1785,7 +1795,7 @@ static void DispatchDetail(ID3D12Resource *native, ID3D12Resource *net_in, ID3D1
     cpu.ptr += static_cast<SIZE_T>(slot) * 5 * stride;
 
     D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
-    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sd.Format = ModelFormat(); sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1;
     lfCore.device->CreateShaderResourceView(native, &sd, cpu); cpu.ptr += stride;
     lfCore.device->CreateShaderResourceView(net_in, &sd, cpu); cpu.ptr += stride;
@@ -1794,7 +1804,7 @@ static void DispatchDetail(ID3D12Resource *native, ID3D12Resource *net_in, ID3D1
     dd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     lfCore.device->CreateShaderResourceView(delta, &dd, cpu); cpu.ptr += stride;
     D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
-    ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    ud.Format = ModelFormat(); ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     lfCore.device->CreateUnorderedAccessView(into, nullptr, &ud, cpu);
 
     ID3D12DescriptorHeap *heaps[] = { g.detail_heap };
@@ -1840,10 +1850,10 @@ static void RunDenoise(ID3D12Resource *output, UINT w, UINT hgt, float amount, b
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.Texture2D.MipLevels = 1;
-        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.Format = ModelFormat();
         for (int i = 0; i < 3; ++i) { lfCore.device->CreateShaderResourceView(want[i], &sd, cpu); cpu.ptr += stride; }
         D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
-        ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        ud.Format = ModelFormat(); ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         lfCore.device->CreateUnorderedAccessView(output, nullptr, &ud, cpu);
         memcpy(g.dn_bound[set], want, sizeof(want));
     }
@@ -1891,14 +1901,14 @@ static void RunFinish(ID3D12Resource *output, UINT w, UINT hgt, float edge, ID3D
     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sd.Texture2D.MipLevels = 1;
-    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.Format = ModelFormat();
     lfCore.device->CreateShaderResourceView(g.finish_tmp, &sd, cpu); cpu.ptr += stride;
     sd.Format = DXGI_FORMAT_R16G16_FLOAT;
     lfCore.device->CreateShaderResourceView(mv, &sd, cpu); cpu.ptr += stride;
-    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.Format = ModelFormat();
     lfCore.device->CreateShaderResourceView(g.finish_hist[ping], &sd, cpu); cpu.ptr += stride;
     D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
-    ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    ud.Format = ModelFormat(); ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     lfCore.device->CreateUnorderedAccessView(output, nullptr, &ud, cpu); cpu.ptr += stride;
     lfCore.device->CreateUnorderedAccessView(next, nullptr, &ud, cpu);
 
@@ -2256,7 +2266,19 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     }
     if (!nr && !sr) return true;
 
-    if (!dlss5::EnsurePipelineAndFeatures(pic_w, pic_h, nw, nh, preset, passes, nr)) return false;
+    const auto live=LiveNr::current();
+    const UINT curve=nr && !sr && !native_here && !from_source_copy && lfHdr.keep && lfHdr.native_pq &&
+        lfCap.bridge12 && lfCap.bridge12->GetDesc().Width==pic_w && lfCap.bridge12->GetDesc().Height==pic_h &&
+        live.localSr()!=3 && !dlss5::EditCache::enabled() && !LiveNr::rejectedCurve.load() ? live.curve() : 0u;
+    auto rejectHalf=[&]() {
+        if (curve) {
+            LiveNr::rejectedCurve=curve;
+            LiveNr::activeCurve=0;
+            Trace("[NR-FP16] curve=%u rejected, retry RGBA8 next frame",curve);
+        }
+    };
+    if (!dlss5::EnsurePipelineAndFeatures(pic_w, pic_h, nw, nh, preset, passes, nr,curve) ||
+        (curve && passes>1 && !dlss5::g.scratch)) { rejectHalf(); return false; }
     if (from_source_copy && !dlss5::g.has_source_copy) return true;
     const bool nativeMotion = dualNrMotion && !from_source_copy &&
         dualNrMotion->GetDesc().Width == nw && dualNrMotion->GetDesc().Height == nh;
@@ -2272,7 +2294,6 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     // Alternate the output targets in relay mode so additional NR passes
     // avoid copying the scratch image back after every evaluation.
     static const bool launcherPing = lfRelay.on || DualFrameRelay::enabled("NODIX_NR_PINGPONG");
-    const auto live=LiveNr::current();
     const bool ping=live.menu() || launcherPing;
     static const bool profileNr = DualFrameRelay::enabled("NODIX_NR_PASS_TIMING") || DualFrameRelay::enabled("NODIX_NR_CADENCE");
     const bool wantsPre=live.localSr()==3 && nr && !sr && small_nr && !from_source_copy && !native_here;
@@ -2329,7 +2350,8 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         }
     }
     const unsigned lookMode=nr && !sr && !from_source_copy ? live.look() : 0;
-    const bool applyLook=lookMode && dlss5::nrLook.setup(pic_w,pic_h);
+    const bool applyLook=(lookMode || curve) && dlss5::nrLook.setup(pic_w,pic_h);
+    if (curve && (!applyLook || !dlss5::nrLook.readyHalf())) { rejectHalf(); return false; }
     if (lookMode && !applyLook && g_inproc_real_count%120==0)
         Trace("[NR-look] could not create receiver composition %u, keeping native output",lookMode);
 
@@ -2372,7 +2394,10 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         lfCap.rgba && lfCap.rgba->GetDesc().Width==pic_w && lfCap.rgba->GetDesc().Height==pic_h;
     auto* inputAnchor=borrowInput ? pipe.picture.gpu_tex : dlss5::g.source_copy;
     if (borrowInput) dlss5::g.has_source_copy=false;
-    if (!borrowInput && !from_source_copy && nr)
+    if (curve) {
+        dlss5::g.has_source_copy=false;
+        dlss5::nrLook.encodeModel(curve);
+    } else if (!borrowInput && !from_source_copy && nr)
     {
         D3D12_RESOURCE_BARRIER save_in[] = {
             Barrier(pipe.picture.gpu_tex,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -2405,7 +2430,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             dlss5::DispatchResize(g_dlss5_native.tex, g_dlss5_native.w, g_dlss5_native.h, dlss5::g.net_in, nw, nh,
                                   g_dlss5_native.format);
         else
-            dlss5::DispatchResize(inputAnchor, pic_w, pic_h, dlss5::g.net_in, nw, nh);
+            dlss5::DispatchResize(inputAnchor, pic_w, pic_h, dlss5::g.net_in, nw, nh,dlss5::ModelFormat(),dlss5::ModelFormat());
         static bool told_native = false;
         if (native_in && !told_native)
         {
@@ -2575,7 +2600,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     };
     if (scaleFirst) {
         dlss5::DispatchResize(nr_color,nw,nh,scaled->inputs[dlss5::firstSlot],firstSize.w,firstSize.h,
-            DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,dlss5::firstSlot);
+            dlss5::ModelFormat(),dlss5::ModelFormat(),dlss5::firstSlot);
         transitionFirst(scaled->inputs[dlss5::firstSlot],true);
         auto* params=dlss5::g.params;
         params->Set("DLSSNR.Color",scaled->inputs[dlss5::firstSlot]);
@@ -2591,6 +2616,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     if (timing) dlss5::nrTimer.stamp(0);
     if (!evaluatePass(scaleFirst ? scaled->handles[dlss5::firstSlot] : dlss5::g.feature, &status))
     {
+        rejectHalf();
         DropCommands();
         return false;
     }
@@ -2602,6 +2628,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             scaleFirst ? scaled->outputs[dlss5::firstSlot] : nr_result,firstSize.w,firstSize.h);
     if (scaleFirst) {
         if (NVSDK_NGX_FAILED(status)) {
+            rejectHalf();
             scaled->failed=true;
             Trace("[NR-scale] first pass failed %08X; revert to native",unsigned(status));
             DropCommands();
@@ -2655,7 +2682,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             if (!chained) {
                 change(nr_result,true);
                 dlss5::DispatchResize(nr_result,nw,nh,input,size.w,size.h,
-                    DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,i);
+                    dlss5::ModelFormat(),dlss5::ModelFormat(),i);
                 change(input,true);
             }
             auto* params=dlss5::g.params;
@@ -2679,6 +2706,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             NVSDK_NGX_Result extra=NVSDK_NGX_Result_Fail;
             if (timing) dlss5::nrTimer.stamp(2*i+2);
             if (!evaluatePass(scaled->handles[i],&extra)) {
+                rejectHalf();
                 scaled->failed=true;
                 DropCommands();
                 return false;
@@ -2720,6 +2748,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             if (timing) dlss5::nrTimer.stamp(2*i+2);
             if (!evaluatePass(dlss5::g.extras[i], &extra_res))
             {
+                rejectHalf();
                 DropCommands();
                 return false;
             }
@@ -2769,6 +2798,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             Trace("[NR-look] mode=%u accepted=%u/%u separate=%d",applyLook ? lookMode : 0u,acceptedPasses,passes,int(scaled!=nullptr));
     }
     vitReady=vit && acceptedPasses==passes;
+    if (acceptedPasses && acceptedPasses!=passes) rejectHalf();
     lastVitFrame=g_inproc_real_count;
     if (NodixVit::Mode() && g_inproc_real_count%120==0) {
         char stats[384]{};
@@ -2822,7 +2852,8 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             lfCore.cmd->ResourceBarrier(1,&b);
         }
         Trace("[dlss5] EvaluateFeature failed 0x%08X (%s)", (unsigned)status, NgxCodeText(status));
-        if (depth_tex != nullptr && !g_dlss5_depth_refused)
+        if (curve) rejectHalf();
+        else if (depth_tex != nullptr && !g_dlss5_depth_refused)
         {
             g_dlss5_depth_refused = true;
             Trace("[dlss5] it failed with the game's depth - DLSS 5 goes on without the depth");
@@ -2833,7 +2864,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             dlss5::g.last_fence = f;
             if (AwaitMark(lfCore.timeline, f, 5000)) dlss5::g.last_fence = 0;
         }
-        dlss5::spareNr.disabled = true;
+        if (!curve) dlss5::spareNr.disabled = true;
         return false;
     }
     } // full evaluation
@@ -2999,7 +3030,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
 
     auto* displayResult=applyLook ? dlss5::nrLook.compose(lookMode,reset) : dlss5::g.result;
     const bool borrowOutput=hdrLocal && sr_done && (directOutput || fuse);
-    if (!borrowOutput) {
+    if (!borrowOutput && !curve) {
     D3D12_RESOURCE_BARRIER copy_in[] = {
         Barrier(displayResult,       D3D12_RESOURCE_STATE_UNORDERED_ACCESS,           D3D12_RESOURCE_STATE_COPY_SOURCE),
         Barrier(pipe.picture.gpu_tex,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -3020,6 +3051,9 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     if (!fence) { dlss5::editCache.valid=false; return false; }
     dlss5::g.last_fence = fence;
     if (scaled) scaled->mark=fence;
+    LiveNr::activeCurve=LiveNr::rejectedCurve.load() ? 0u : curve;
+    if (curve && (reset || g_inproc_real_count%300==0))
+        Trace("[NR-FP16] curve=%u passes=%u accepted=%u",curve,passes,UINT(LiveNr::accepted.load()));
     if (applyLook) {
         if (displayResult==dlss5::g.result) lfHdr.linearLook=dlss5::nrLook.sceneOut;
         if (dlss5::nrLook.measured) {

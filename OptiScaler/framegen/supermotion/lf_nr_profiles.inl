@@ -87,7 +87,7 @@ static ScaleProfile* SelectScaleProfile(UINT w,UINT h,UINT passes) {
         if (i==firstSlot ? !firstReduced : i>=passes-1) continue;
         const auto size=dims[i];
         p.sizes[i]=size;
-        const auto fmt=DXGI_FORMAT_R8G8B8A8_UNORM;
+        const auto fmt=g.source_copy->GetDesc().Format;
         if (i!=1 || !p.fused)
             p.inputs[i]=MakeTex(size.w,size.h,fmt,true,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         p.outputs[i]=MakeTex(size.w,size.h,fmt,true,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

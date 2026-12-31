@@ -5615,6 +5615,15 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
         if (!config->DlssNrEnabled.value_or_default())
             ImGui::TextWrapped("Enable DLSS 5 to run NR. Frame generation stays under Super Motion control.");
         toggle("Control NR passes here (override startup profile)",config->DualUseMenu);
+        toggle("FP16 multipass on RTX 5080",config->DualFp16);
+        const char* curves[]={"RGBA8 / standard","GITC - luminance Neutwo","Janblade - reversible peak",
+            "Janblade - balanced","Janblade - soft knee","Janblade - HLG","Janblade - PQ (203 nits)","Janblade - linear (clips above white)"};
+        if (config->DualFp16.value_or_default()) {
+            int index=std::clamp(config->DualCurve.value_or_default(),1,7)-1;
+            if (ImGui::Combo("NR input curve",&index,curves+1,7)) config->DualCurve=index+1;
+            ImGui::TextWrapped("Native HDR10 required. Enable pass control. Pre-SR and Edit Cache use RGBA8. Changing precision or curve resets NR history.");
+            if (LiveNr::rejectedCurve.load()) ImGui::TextWrapped("FP16 failed. Using RGBA8 until a profile change or Refresh / retry.");
+        }
         int localSr=std::clamp(config->DualLocalSr.value_or_default(),0,3);
         if (ImGui::Button("3 passes at 67% + local SR")) {
             config->DualUseMenu=true;
@@ -5695,6 +5704,8 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
         else ImGui::TextDisabled("Profile active");
         ImGui::TextWrapped("Changes apply automatically. Save Settings keeps the profile after restart.");
         ImGui::SeparatorText("RTX 5080 / Last NR evaluation");
+        const unsigned activeCurve=LiveNr::activeCurve.load();
+        ImGui::Text("NR input: %s%s",activeCurve ? "FP16 / " : "",curves[activeCurve]);
         const unsigned accepted=LiveNr::accepted.load();
         const unsigned attempted=LiveNr::requested.load();
         const auto out=LiveNr::outputSize.load();
@@ -5729,7 +5740,7 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
             slider("Skin structure (%)",LiveNr::skin,-100,250);
             ImGui::EndDisabled();
         }
-        if (look) {
+        if (look || activeCurve) {
             ImGui::SeparatorText("HDR and colour / this session");
             ImGui::TextUnformatted(LiveNr::hdrActive.load() ?
                 "HDR10 PQ > Linear FP16 > HDR10 PQ" : "SDR proxy composition / waiting for native HDR10");

@@ -1,5 +1,18 @@
 # DualGPU 4090 + 5080 (experimental D3D12 fork)
 
+## Optional FP16 multipass on the receiver
+
+Under Dual GPU, enable menu control and FP16 multipass on RTX 5080. Select NR input curve and save settings.
+In [NodixDual], Fp16=true enables the path and Curve selects 1 GITC luminance Neutwo,
+2 Janblade reversible peak, 3 balanced, 4 soft knee, 5 HLG, 6 PQ (203 nits), or 7 linear clipped at white.
+These are adaptations of the curve families. The composition look remains independent.
+
+Native HDR10 stays on the existing transfer path. The receiver encodes a bounded model input
+directly from PQ, keeps NR color targets in RGBA16_FLOAT and reconstructs edits on the original HDR scene.
+This does not imply linear HDR support inside the neural network. The FG motion check retains its proxy.
+Pre-SR mode, Edit Cache and non-native inputs use the standard path. Check NR input and [NR-FP16]
+in the log for the effective path. On rejection, change the profile to retry. Default is off.
+
 ## Async HDR transfer and composition profiles
 
 Keep Play.NODIX_HDR_ASYNC=1 and the same GPU assignments. In [NodixStartup]

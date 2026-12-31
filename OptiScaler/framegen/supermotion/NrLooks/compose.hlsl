@@ -1,5 +1,6 @@
 // Model edits are measured in proxy space and reconstructed on the native HDR scene.
 #include "look_common.hlsli"
+#include "ModelCurves.hlsli"
 cbuffer LookConstants : register(b0) {
     uint widthPx, heightPx, mode, nativeHdr;
     float amount, colourMix, detailGain, toneGain;
@@ -8,7 +9,7 @@ cbuffer LookConstants : register(b0) {
     uint previewWidth, previewHeight, previewPass, reservedValue;
     float haloGain, brightenGain, darkenGain, hueGain;
     float chromaGain, lowGain, midGain, highGain;
-    float upLimit, downLimit, chromaLimit, paddingLast;
+    float upLimit, downLimit, chromaLimit; uint inputCurve;
 };
 Texture2D<float4> originalTex : register(t0);
 Texture2D<float4> resultTex : register(t1);
@@ -34,7 +35,7 @@ float3 RenoCompose(float3 src,float3 model) {
     return GamutClip(lerp(src*bounded,OkLabToLinear(lab),saturate(colourMix)));
 }
 float4 EditAt(int2 p) {
-    return ChangeField(nativeHdr!=0 ? ENCODING_SCRGB : ENCODING_SRGB,originalTex[p].rgb,resultTex[p].rgb,true);
+    return ChangeField(nativeHdr!=0 ? ENCODING_SCRGB : ENCODING_SRGB,EditCode(originalTex[p].rgb,inputCurve),EditCode(resultTex[p].rgb,inputCurve),true);
 }
 float3 GitcChange(int2 p,float3 src,bool sdr) {
     int2 hi=int2(widthPx,heightPx)-1;
@@ -86,6 +87,12 @@ float3 Preview(float2 uv) {
 void main(uint3 id:SV_DispatchThreadID) {
     if (id.x>=widthPx || id.y>=heightPx) return;
     int2 p=int2(id.xy);
+    if (mode==99) {
+        float3 srcNits=PqToNits(originalTex[p].rgb);
+        float3 scene=mul(BT2020_TO_BT709,srcNits)/(80.0*max(whiteScale,.001));
+        targetTex[p]=float4(ModelEncode(scene,inputCurve),1);
+        return;
+    }
     float4 base=originalTex[p];
     float2 uv=(float2(id.xy)+.5)/float2(widthPx,heightPx);
     bool compareLeft=previewPass!=0 && uv.x<previewSplit;
@@ -96,7 +103,7 @@ void main(uint3 id:SV_DispatchThreadID) {
         float white=max(whiteScale,.001);
         float3 original=mul(BT2020_TO_BT709,PqToNits(nativeTex[p].rgb))/80.0;
         float3 scene=original/white;
-        float3 rebuilt=SceneLook(p,scene,base.rgb,model,raw)*white;
+        float3 rebuilt=SceneLook(p,scene,EditCode(base.rgb,inputCurve),EditCode(model,inputCurve),raw || mode==0)*white;
         float exposure=raw?0:exposureEv;
         if(!raw && autoWeight>0) exposure+=autoWeight*clamp(meterTex[uint2(0,0)].y,-1.5,1.5);
         rebuilt*=exp2(exposure);

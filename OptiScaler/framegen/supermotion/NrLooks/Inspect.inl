@@ -10,7 +10,7 @@ void beginInspect() {
     sampling=false;
     constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (wanted && !previewTex)
-        previewTex=MakeTex(w,h,DXGI_FORMAT_R8G8B8A8_UNORM,false,read);
+        previewTex=MakeTex(w,h,g.source_copy->GetDesc().Format,false,read);
     if (!LiveNr::measure.load()) { LiveNr::samplesReady=0; return; }
     if (pendingMark) {
         const auto done=lfCore.timeline->GetCompletedValue();
@@ -62,13 +62,13 @@ void inspect(UINT index,ID3D12Resource* src,ID3D12Resource* dst,UINT width,UINT 
         auto cpu=views->GetCPUDescriptorHandleForHeapStart();
         auto gpu=views->GetGPUDescriptorHandleForHeapStart();
         const auto step=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        const UINT offset=(UINT(lfCore.ring_slot)*48+12+6*index)*step;
+        const UINT offset=(UINT(lfCore.ring_slot)*54+12+6*index)*step;
         cpu.ptr+=offset; gpu.ptr+=offset;
         ID3D12Resource* inputs[5]={src,dst};
         for (auto* t:inputs) {
             D3D12_SHADER_RESOURCE_VIEW_DESC s{};
             s.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
-            s.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+            s.Format=t ? t->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM;
             s.Texture2D.MipLevels=1; s.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             dev->CreateShaderResourceView(t,&s,cpu); cpu.ptr+=step;
         }

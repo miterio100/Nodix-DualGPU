@@ -10,6 +10,7 @@
 namespace LiveNr {
 using Word = std::uint64_t;
 inline std::atomic<Word> pending{0}, applied{0}, input{0};
+inline std::atomic<unsigned> activeCurve{0}, rejectedCurve{0};
 inline std::atomic<Word> quietUntil{0};
 inline Word nowMs() {
     return Word(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -46,6 +47,7 @@ struct Settings {
     Word bits;
     bool menu() const { return (bits & 8)!=0; }
     unsigned localSr() const { return menu() ? unsigned((bits>>50)&3) : 0; }
+    unsigned curve() const { return menu() ? unsigned((bits>>52)&7) : 0; }
     unsigned count() const { return unsigned(bits & 7); }
     unsigned look() const { return unsigned((bits>>4)&3); }
     unsigned resolution() const { return unsigned((bits>>6)&3); }
@@ -58,6 +60,7 @@ template<class C> inline Word snapshot(C* c) {
     b|=Word(std::clamp(c->DualLook.value_or_default(),0,2))<<4;
     b|=Word(std::clamp(c->DualResolution.value_or_default(),0,2))<<6;
     b|=Word(std::clamp(c->DualLocalSr.value_or_default(),0,3))<<50;
+    if (c->DualFp16.value_or_default()) b|=Word(std::clamp(c->DualCurve.value_or_default(),1,7))<<52;
     unsigned i=0;
     for(auto* v:{&c->DualPass1,&c->DualPass2,&c->DualPass3,&c->DualPass4,&c->DualPass5,&c->DualPass6}) {
         b|=Word(std::clamp(v->value_or_default(),25,100))<<(8+7*i);
@@ -66,6 +69,7 @@ template<class C> inline Word snapshot(C* c) {
     return b;
 }
 inline void resetStatus() {
+    activeCurve=0;
     samplesReady=0;
     previewActive=0;
     hdrActive=false;
