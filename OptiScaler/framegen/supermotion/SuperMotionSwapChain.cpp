@@ -4398,11 +4398,15 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     bool profileChanged=false;
     if (_relay) {
         const auto previous=LiveNr::applied.load();
-        auto next=LiveNr::pending.exchange(0);
+        auto next=LiveNr::consume();
         if (!previous && !next) next=LiveNr::snapshot(Config::Instance());
         if (next) {
             const LiveNr::Settings chosen{next};
-            if (previous && dlss5::g.last_fence && !dlss5::AcquireNrFrame(false)) {
+            // HDR and FG can still reference the NR output after its own fence.
+            const auto lastUse=lfCore.timeline_value;
+            if (previous && ((lastUse && lfCore.timeline &&
+                lfCore.timeline->GetCompletedValue()<lastUse && !AwaitMark(lfCore.timeline,lastUse,10000)) ||
+                (dlss5::g.last_fence && !dlss5::AcquireNrFrame(false)))) {
                 LiveNr::Word empty=0;
                 LiveNr::pending.compare_exchange_strong(empty,next);
                 return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
@@ -4418,8 +4422,8 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
             LiveNr::resetStatus();
             LiveNr::applied=next;
             profileChanged=true;
-            LOG_INFO("[NodixDual] Gameplay menu={} passes={} resolution={} look={} manual={}/{}/{}/{}/{}/{}",
-                     chosen.menu(),chosen.count(),chosen.resolution(),chosen.look(),
+            LOG_INFO("[NodixDual] Gameplay menu={} passes={} resolution={} look={} localSr={} manual={}/{}/{}/{}/{}/{}",
+                     chosen.menu(),chosen.count(),chosen.resolution(),chosen.look(),chosen.localSr(),
                      chosen.pct(0),chosen.pct(1),chosen.pct(2),chosen.pct(3),chosen.pct(4),chosen.pct(5));
         }
     }
@@ -4862,8 +4866,10 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         g_dlss5_depth = {};
         g_dlss5_native = {};
     }
-    else if (g_game_sr_kind == 0)
-        GameSrDrop(); // (turned off: the upscaler goes; nothing when there was none)
+    else if (g_game_sr_kind == 0) {
+        if (_relay && LiveNr::requested.load()) LiveNr::resetStatus();
+        GameSrDrop();
+    }
 
     lfShow.history_restart = restart;
 

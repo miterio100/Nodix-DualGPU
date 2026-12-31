@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
@@ -9,6 +10,23 @@
 namespace LiveNr {
 using Word = std::uint64_t;
 inline std::atomic<Word> pending{0}, applied{0}, input{0};
+inline std::atomic<Word> quietUntil{0};
+inline Word nowMs() {
+    return Word(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+inline void request(Word next,bool dragging=false) {
+    // Only coalesce continuous edits. A release or a combo selection is immediate.
+    quietUntil.store(dragging ? nowMs()+150 : 0);
+    pending.store(next);
+}
+inline Word consume() {
+    if (!pending.load()) return 0;
+    const auto due=quietUntil.load();
+    if (due && nowMs()<due) return 0;
+    return pending.exchange(0);
+}
+inline std::atomic<unsigned> outputSize{0}, requested{0};
 inline std::atomic<unsigned> effective[6]{}, accepted{0}, activeLook{0}, activeLocal{0};
 inline std::atomic<int> strength{100}, colour{100}, detail{100}, tone{100}, split{0}, exposure{0};
 inline std::atomic<bool> meter{false};
@@ -42,6 +60,8 @@ template<class C> inline Word snapshot(C* c) {
 }
 inline void resetStatus() {
     accepted=0;
+    requested=0;
+    outputSize=0;
     activeLook=0;
     activeLocal=0;
     for(auto& size:effective) size=0;

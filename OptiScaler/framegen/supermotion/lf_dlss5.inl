@@ -2746,13 +2746,16 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     }
 
     if (live.bits) {
-        LiveNr::accepted=acceptedPasses;
-        if (g_inproc_real_count%300==0)
-            Trace("[NR-look] mode=%u accepted=%u/%u separate=%d",applyLook ? lookMode : 0u,acceptedPasses,passes,int(scaled!=nullptr));
+        LiveNr::outputSize.store(LiveNr::pack(pic_w,pic_h),std::memory_order_relaxed);
+        LiveNr::requested.store(passes,std::memory_order_relaxed);
         for (UINT i=0;i<passes;++i) {
             const auto size=i && scaled ? scaled->sizes[i-1] : firstSize;
-            LiveNr::effective[i]=i<acceptedPasses ? LiveNr::pack(size.w,size.h) : 0u;
+            LiveNr::effective[i].store(i<acceptedPasses ? LiveNr::pack(size.w,size.h) : 0u,
+                                       std::memory_order_relaxed);
         }
+        LiveNr::accepted.store(acceptedPasses,std::memory_order_release);
+        if (g_inproc_real_count%300==0)
+            Trace("[NR-look] mode=%u accepted=%u/%u separate=%d",applyLook ? lookMode : 0u,acceptedPasses,passes,int(scaled!=nullptr));
     }
     vitReady=vit && acceptedPasses==passes;
     lastVitFrame=g_inproc_real_count;

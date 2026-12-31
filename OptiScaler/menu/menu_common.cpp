@@ -5609,6 +5609,8 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
             if (ImGui::Checkbox(label, &value)) setting = value;
         };
         ImGui::PushID("GameplayNR");
+        const auto beforeEdit=LiveNr::snapshot(config);
+        bool dragging=false, released=false;
         ImGui::SeparatorText("Gameplay  /  DLSS 5 on RTX 5080");
         if (!config->DlssNrEnabled.value_or_default())
             ImGui::TextWrapped("Enable DLSS 5 to run NR. Frame generation stays under Super Motion control.");
@@ -5626,7 +5628,7 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
         }
         const auto runningSr=LiveNr::activeLocal.load();
         if (runningSr) ImGui::Text("Last receiver evaluation: %s",srModes[runningSr]);
-        else if (localSr) ImGui::TextWrapped("Local SR inactive or waiting for depth and motion. Apply now, then check [LocalSR] in the log.");
+        else if (localSr) ImGui::TextWrapped("Local SR inactive or waiting for depth and motion. Check [LocalSR] in the log.");
         ImGui::BeginDisabled(!config->DualUseMenu.value_or_default());
         int count=std::clamp(config->DualPasses.value_or_default(),1,6);
         int resolution=std::clamp(config->DualResolution.value_or_default(),0,2);
@@ -5648,6 +5650,8 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
         }
         if (ImGui::SliderInt("Passes",&count,1,6,"%d",ImGuiSliderFlags_AlwaysClamp))
             config->DualPasses=count;
+        dragging=ImGui::IsItemActive();
+        released=ImGui::IsItemDeactivatedAfterEdit();
         const char* modes[]={"Manual per pass","SR input after pass 1","SR input on every pass"};
         if (localSr==3) ImGui::TextWrapped("Native game input and jitter on 5080. Keeps the final 4090 RR frame for composition. Extra PCIe traffic. Falls back to 67%% + Residual without a matching input.");
         else if (localSr) ImGui::TextWrapped("All NR passes run at 67%% on the 5080 before local SR.");
@@ -5669,27 +5673,43 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
                 ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x*0.52f);
                 if (ImGui::SliderInt("##resolution",&pct,25,100,"%d%%",ImGuiSliderFlags_AlwaysClamp))
                     *sizes[i]=pct;
-            }
-            const auto actual=LiveNr::effective[i].load();
-            if (actual) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("Live %u x %u",actual&65535u,actual>>16);
+                dragging |= ImGui::IsItemActive();
+                released |= ImGui::IsItemDeactivatedAfterEdit();
             }
             ImGui::PopID();
         }
-        if (!localSr) ImGui::TextWrapped("Independent sizes need model A, motion, depth and Edit Cache off. SR input uses dimensions only. Apply again to sample a changed size.");
+        if (!localSr) ImGui::TextWrapped("Independent sizes need model A, motion, depth and Edit Cache off. SR input uses dimensions only. Refresh to sample a changed size.");
         ImGui::EndDisabled();
         ImGui::SeparatorText("Colour after NR  /  Auto");
         ImGui::TextWrapped("HDR10 follows the game's PQ output. Colour edits are combined with the original HDR frame.");
         int look=std::clamp(config->DualLook.value_or_default(),0,2);
         const char* looks[]={"Native (no extra shader)","RenoDX - NODIX luminance and colour","GITC - tone and detail"};
         if (ImGui::Combo("Composition",&look,looks,3)) config->DualLook=look;
-        if (ImGui::Button("Apply now")) LiveNr::pending.store(LiveNr::snapshot(config));
+        const auto edited=LiveNr::snapshot(config);
+        const bool refresh=ImGui::Button("Refresh / retry");
+        if (refresh || edited!=beforeEdit || (released && edited!=LiveNr::applied.load()))
+            LiveNr::request(edited,dragging && !refresh);
         ImGui::SameLine();
         if (LiveNr::pending.load()) ImGui::TextDisabled("Applying...");
-        else if (LiveNr::snapshot(config)!=LiveNr::applied.load()) ImGui::TextDisabled("Unapplied edits");
-        else ImGui::TextDisabled("Accepted %u  /  %s",LiveNr::accepted.load(),looks[LiveNr::activeLook.load()]);
-        ImGui::TextWrapped("Changing NR sizes can briefly stall. Save the INI to keep passes, resolution and composition.");
+        else if (edited!=LiveNr::applied.load()) ImGui::TextDisabled("Waiting for receiver");
+        else ImGui::TextDisabled("Profile active");
+        ImGui::TextWrapped("Changes apply automatically. Save Settings keeps the profile after restart.");
+        ImGui::SeparatorText("RTX 5080 / Last NR evaluation");
+        const unsigned accepted=LiveNr::accepted.load();
+        const unsigned attempted=LiveNr::requested.load();
+        const auto out=LiveNr::outputSize.load();
+        const unsigned ow=out&65535u, oh=out>>16;
+        if (!attempted || !ow || !oh) ImGui::TextDisabled("Waiting for NR evaluation");
+        else {
+            ImGui::Text("Accepted %u / %u   |   Output %u x %u",accepted,attempted,ow,oh);
+            ImGui::TextWrapped("Active composition  %s",looks[LiveNr::activeLook.load()]);
+            for (unsigned i=0;i<attempted && i<6;++i) {
+                const auto size=LiveNr::effective[i].load();
+                const unsigned w=size&65535u,h=size>>16;
+                if (i>=accepted || !size) ImGui::TextDisabled("Pass %u   Not accepted",i+1);
+                else ImGui::Text("Pass %u   %u x %u   (%.1f%% x %.1f%%)",i+1,w,h,100.0*w/ow,100.0*h/oh);
+            }
+        }
         if (look) {
             auto slider=[](const char* label, std::atomic<int>& item,int lo,int hi) {
                 int n=item.load();
@@ -12079,7 +12099,7 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
             else if (strcmp(tab.label, "Dual GPU") == 0)
             {
                 heading = "Dual GPU - RTX 4090 + RTX 5080";
-                subtitle = "Choose passes and local SR, then Apply now. Save Settings keeps changes after restart.";
+                subtitle = "Passes and local SR update automatically. Save Settings keeps changes after restart.";
             }
             else if (strcmp(tab.label, "DLSS 5") == 0)
             {

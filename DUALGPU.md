@@ -642,7 +642,7 @@ Custom also supports -Pass1 90 -Pass2 80 -Pass3 80 with -NrOptions PerPass,Async
 
 Open **Super Motion (NODIX MFG) Settings** and expand **NODIX Dual GPU - NR & presentation**.
 Leave DLSS 5 enabled. Set passes here overrides the launcher for count and
-scale. Apply now changes NR at a frame boundary. Save Settings persists the
+scale. Changes take effect automatically at a frame boundary. Save Settings persists the
 selection. Advanced experiments still require a restart. At 3440x1440 the
 100/70/70 preset uses 3440x1440 then 2408x1008 twice. See Gameplay below.
 
@@ -774,7 +774,7 @@ No log can diagnose every failure. Extra probes have a measurable cost.
 ## Experimental pre-SR colour on the receiver
 
 In the 5080 after NR selector choose Pre-SR input + local SR (experimental)
-and Apply now. Save Settings persists LocalSr=3. LocalSr=2 remains the
+and wait for the live readout. Save Settings persists LocalSr=3. LocalSr=2 remains the
 67% residual control. The passes slider still applies. Test with three passes,
 model A, Upscaler FG input, Receiver COPY and guide planes enabled.
 
@@ -796,8 +796,7 @@ against mode 2 in the same scene.
 ## Experimental receiver DLSS SR
 
 In Super Motion > NODIX Dual GPU - NR & presentation, enable DLSS 5,
-choose **3 passes at 67% + local SR**, select the receiver mode and press
-**Apply now**. Save Settings persists the choice. The existing 100/70/70
+choose **3 passes at 67% + local SR**, select the receiver mode and check the live readout. Save Settings persists the choice. The existing 100/70/70
 and All 100% buttons turn off receiver SR. Manual sizes are retained while
 the receiver override is active.
 
@@ -811,14 +810,17 @@ The original depth and motion resources remain available for FG.
 
 Look for [LocalSR] create and evaluated lines with the receiver LUID and
 dimensions. Missing guides or an NGX refusal use the normal reduced NR
-resolve. Apply again to retry after a refusal. A second temporal upscale
+resolve. Use Refresh / retry to retry after a refusal. A second temporal upscale
 of reconstructed pixels can soften motion or cause ghosting. This mode
 uses the serialized small NR path, so measure latency as well as FPS.
 
 ## Gameplay NR controls
 
-Open Super Motion > NODIX Dual GPU - NR & presentation. Enable Set passes
-here and choose one to six passes. Apply now publishes one settings snapshot.
+Open Dual GPU and enable Control NR passes here. Choose one to six passes.
+The renderer receives the whole profile automatically. Slider edits are
+coalesced for 150 ms during a drag and published on release. The live panel
+reports the last NR evaluation, including accepted pass count, dimensions
+and percentage of output width and height. Save Settings persists the profile.
 Resource changes wait for the receiver fence. FG remains configured. A change
 that creates new NGX handles can hitch. The Live numbers show actual working
 sizes for accepted evaluations, including a fallback. Save Settings writes
@@ -831,7 +833,7 @@ the profile to [NodixDual]. UseMenu=false preserves launcher pass controls.
   the regular NR scaler. With multiple passes, independent sizing needs model
   A, native depth and motion and Edit Cache disabled. Without these the
   regular NR path remains available. Pass timing covers at most four passes.
-- SR matching latches an even working size for the output. Apply again to
+- SR matching latches an even working size for the output. Use Refresh / retry to
   resample dynamic resolution. Only dimensions are shared. The receiver
   still gets the reconstructed colour image. No extra DLSS SR evaluation
   or pre-SR colour transfer is performed.
