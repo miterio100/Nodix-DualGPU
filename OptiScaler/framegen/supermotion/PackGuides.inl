@@ -77,7 +77,7 @@ void main(uint3 id:SV_DispatchThreadID) {
         cpu.ptr+=step;
         D3D12_SHADER_RESOURCE_VIEW_DESC z{};
         z.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        z.Format=DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        z.Format=g.source[2]->GetDesc().Format==DXGI_FORMAT_R16_FLOAT ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
         z.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D; z.Texture2D.MipLevels=1;
         game->CreateShaderResourceView(g.source[2].Get(),&z,cpu);
         cpu.ptr+=step;

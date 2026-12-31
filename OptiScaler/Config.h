@@ -455,6 +455,11 @@ class Config
     CustomOptional<bool> DualEarlyGuideExport { false };
     CustomOptional<bool> DualChunkedColor { false };
     CustomOptional<bool> DualPcieScheduling { false };
+    CustomOptional<bool> DualPairedCapture { false };
+    CustomOptional<bool> DualSelectiveCopy { false };
+    CustomOptional<bool> DualBatchBarriers { false };
+    CustomOptional<bool> DualAdaptivePcie { false };
+    CustomOptional<bool> DualIndependentSlots { false };
     CustomOptional<bool> DualUseMenu { false };
     CustomOptional<int> DualPasses { 3 };
     CustomOptional<int> DualPass1 { 100 };

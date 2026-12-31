@@ -5634,6 +5634,11 @@ static void DrawNodixDualSettings(Config* config)
         toggle("Early Guide Export##dual", config->DualEarlyGuideExport);
         toggle("Chunked Color Transfer##dual", config->DualChunkedColor);
         toggle("PCIe Scheduling##dual", config->DualPcieScheduling);
+        toggle("Direct paired capture##dual", config->DualPairedCapture);
+        toggle("Depth plane only##dual", config->DualSelectiveCopy);
+        toggle("Batch barriers##dual", config->DualBatchBarriers);
+        toggle("Adaptive PCIe##dual", config->DualAdaptivePcie);
+        toggle("Independent guide retirement##dual", config->DualIndependentSlots);
         ImGui::TextWrapped("Launcher flags for individual experiments take priority over these checkboxes.");
     }
 }

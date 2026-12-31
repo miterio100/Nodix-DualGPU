@@ -42,10 +42,19 @@ param(
     [ValidateRange(25,100)][int]$Pass3Y=100,
     [ValidateSet("Base","Direct","Fused","Early","Chunks","Schedule","All")]
     [string[]]$PcieProfile,
+    [ValidateSet("Base","Paired","Selective","Barriers","Adaptive","Slots","All")]
+    [string[]]$InputProfile,
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if ($InputProfile) {
+    if ($PcieProfile) { throw "Select InputProfile or PcieProfile separately." }
+    if ($InputProfile.Count -gt 1 -and ($InputProfile -contains "Base" -or $InputProfile -contains "All")) {
+        throw "Use Base or All alone."
+    }
+    $PcieProfile=@("Base")
+}
 if ($PcieProfile) {
     if ($PcieProfile.Count -gt 1 -and ($PcieProfile -contains "Base" -or $PcieProfile -contains "All")) {
         throw "Use Base or All alone."
@@ -288,6 +297,10 @@ if ($PcieProfile) {
     }
     foreach($flag in "ADAPTIVE_GATE","DEFERRED_PRESENT","EARLY_RETIREMENT","ASYNC_DECISION") {
         $start.EnvironmentVariables["NODIX_$flag"]="0"
+    }
+    $inputs=@{Paired="PAIRED_CAPTURE"; Selective="SELECTIVE_COPY"; Barriers="BATCH_BARRIERS"; Adaptive="ADAPTIVE_PCIE"; Slots="INDEPENDENT_SLOTS"}
+    foreach ($key in $inputs.Keys) {
+        $start.EnvironmentVariables["NODIX_$($inputs[$key])"]=[string][int]($InputProfile -contains "All" -or $InputProfile -contains $key)
     }
     $start.EnvironmentVariables["NODIX_TRANSFER_OVERLAP"]="1"
     $start.EnvironmentVariables["NODIX_PROFILE_COPY"]="1"

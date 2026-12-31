@@ -122,6 +122,7 @@ class SuperMotionSwapChain final : public IDXGISwapChain4
 
     bool IsReady() const { return _buffers[0] != nullptr && _real3 != nullptr && (!_relay || _engineReady); }
     IDXGISwapChain1* Real() const { return _real; }
+    bool HasGuidePlanes() const;
     UINT64 TrackPlane(int slot,ID3D12GraphicsCommandList* cmd,ID3D12Resource* copy,bool depth);
     void PlanRelayCapture(SuperMotionNativeFrameData& data, ID3D12CommandQueue* queue);
     void SetNativeFrameData(const SuperMotionNativeFrameData& data);

@@ -65,9 +65,9 @@ class DualFrameRelay
         Ptr<Texture> back;
         UINT64 hz=0;
         bool tried=false;
-        void start(ID3D12Device* dev, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list) {
+        void start(ID3D12Device* dev, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list, bool required=false) {
             static const bool profilePlanes=enabled("NODIX_PROFILE_COPY");
-            if (!stages() && !profilePlanes) return;
+            if (!required && !stages() && !profilePlanes) return;
             if (!tried) {
                 tried=true;
                 D3D12_QUERY_HEAP_DESC desc{};
@@ -145,6 +145,7 @@ class DualFrameRelay
     {
         if (!rendered) return true;
         if (!frequency && RELAY_FAILED(producer->GetTimestampFrequency(&frequency))) return false;
+        clockStats.collect(frequency);
         if (!s.queries) {
             D3D12_QUERY_HEAP_DESC q{};
             q.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP; q.Count=3;
@@ -293,7 +294,7 @@ void main(uint3 p:SV_DispatchThreadID) {
         auto* src=s.source[2].Get();
         auto cpu=s.zViews->GetCPUDescriptorHandleForHeapStart();
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Format=DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        srv.Format=src->GetDesc().Format==DXGI_FORMAT_R16_FLOAT ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
         srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
         srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv.Texture2D.MipLevels=1;
@@ -514,11 +515,15 @@ void main(uint3 p : SV_DispatchThreadID) {
 #include "PackGuides.inl"
 #include "PlaneFlow.inl"
 public:
+    bool guidePlanesActive() const { return planes; }
     bool attachPlanes(ID3D12CommandQueue* q) {
         producerQueue=q;
-        if (!planes || !advance || q->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+        if (q->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+        const bool trace=clockStats.pre && clockStats.probe.attach(game.Get(),q);
+        if (clockStats.pre) LOG_INFO("[NodixDual] fence-backed DIRECT input probe={}",trace);
+        if (!planes || !advance) return trace;
         std::lock_guard lock(PlaneTap::mutex);
-        if (PlaneTap::owner) return false;
+        if (PlaneTap::owner) return trace;
         PlaneTap::owner=this;
         PlaneTap::submit=[](void* self,Texture* mv,Texture* z,UINT64 ticket) {
             static_cast<DualFrameRelay*>(self)->ahead(mv,z,ticket);
@@ -527,6 +532,7 @@ public:
         return true;
     }
     void detachPlanes() {
+        clockStats.probe.detach();
         std::lock_guard lock(PlaneTap::mutex);
         if (PlaneTap::owner==this) {
             PlaneTap::target.store(nullptr);

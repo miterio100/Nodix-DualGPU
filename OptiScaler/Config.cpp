@@ -487,6 +487,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             DualEarlyGuideExport.set_from_config(readBool("NodixDual", "EarlyGuideExport"));
             DualChunkedColor.set_from_config(readBool("NodixDual", "ChunkedColor"));
             DualPcieScheduling.set_from_config(readBool("NodixDual", "PcieScheduling"));
+            DualPairedCapture.set_from_config(readBool("NodixDual", "PairedCapture"));
+            DualSelectiveCopy.set_from_config(readBool("NodixDual", "SelectiveCopy"));
+            DualBatchBarriers.set_from_config(readBool("NodixDual", "BatchBarriers"));
+            DualAdaptivePcie.set_from_config(readBool("NodixDual", "AdaptivePcie"));
+            DualIndependentSlots.set_from_config(readBool("NodixDual", "IndependentSlots"));
             DualUseMenu.set_from_config(readBool("NodixDual", "UseMenu"));
             DualPasses.set_from_config(readInt("NodixDual", "Passes"));
             DualPass1.set_from_config(readInt("NodixDual", "Pass1"));
@@ -2004,6 +2009,11 @@ bool Config::SaveIni()
         ini.SetValue("NodixDual", "EarlyGuideExport", GetBoolValue(Instance()->DualEarlyGuideExport.value_for_config()).c_str());
         ini.SetValue("NodixDual", "ChunkedColor", GetBoolValue(Instance()->DualChunkedColor.value_for_config()).c_str());
         ini.SetValue("NodixDual", "PcieScheduling", GetBoolValue(Instance()->DualPcieScheduling.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "PairedCapture", GetBoolValue(Instance()->DualPairedCapture.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "SelectiveCopy", GetBoolValue(Instance()->DualSelectiveCopy.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "BatchBarriers", GetBoolValue(Instance()->DualBatchBarriers.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "AdaptivePcie", GetBoolValue(Instance()->DualAdaptivePcie.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "IndependentSlots", GetBoolValue(Instance()->DualIndependentSlots.value_for_config()).c_str());
         ini.SetValue("NodixDual", "UseMenu", GetBoolValue(Instance()->DualUseMenu.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Passes", GetIntValue(Instance()->DualPasses.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Pass1", GetIntValue(Instance()->DualPass1.value_for_config()).c_str());

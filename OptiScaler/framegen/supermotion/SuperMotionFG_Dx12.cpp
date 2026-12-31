@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Early5080.h"
+#include "NodixDualProfile.h"
 #include "SuperMotionFG_Dx12.h"
 #include <Config.h>
 #include <State.h>
@@ -20,8 +21,19 @@ SuperMotionFG_Dx12::~SuperMotionFG_Dx12()
     ReleaseQueues();
 }
 
+void SuperMotionFG_Dx12::PairSlot::release()
+{
+    DeferredRelease::Release(views);
+    for(auto& t:out) DeferredRelease::Release(t);
+    for(auto& t:in) t.Reset();
+}
+
 void SuperMotionFG_Dx12::ReleaseObjects()
 {
+    for(auto& p:_pairs) p.release();
+    DeferredRelease::Release(_pairPipe);
+    DeferredRelease::Release(_pairRoot);
+    _pairFailed=false;
     for (size_t i = 0; i < BUFFER_COUNT; i++)
     {
         DeferredRelease::Release(_uiCommandAllocator[i]);
@@ -166,6 +178,9 @@ ID3D12Resource* SuperMotionFG_Dx12::TakeDepth(ID3D12GraphicsCommandList* list, i
     case DXGI_FORMAT_R24G8_TYPELESS:
     case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
         read = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        break;
+    case DXGI_FORMAT_R16_FLOAT:
+        read = DXGI_FORMAT_R16_FLOAT;
         break;
     case DXGI_FORMAT_D16_UNORM:
     case DXGI_FORMAT_R16_TYPELESS:
@@ -912,6 +927,136 @@ bool SuperMotionFG_Dx12::Present()
     return _isActive;
 }
 
+// Called before NGX evaluation, while both ValidNow inputs are still valid.
+// Private surfaces remain readable by the ordinary present fallback.
+bool SuperMotionFG_Dx12::CapturePair(Dx12Resource mv, Dx12Resource z)
+{
+    const auto& cfg = DualStartup();
+    auto* cmd = mv.cmdList;
+    if (!cfg.paired || !Config::Instance()->DualGpu5080.value_or_default() ||
+        !_device || !_proxy || !_proxy->HasGuidePlanes() || !IsActive() || _pairFailed ||
+        !cmd || cmd != z.cmdList || cmd->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT ||
+        WillFlip(&mv) || WillFlip(&z)) return false;
+    const auto m=mv.resource->GetDesc(), d=z.resource->GetDesc();
+    constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    auto plain=[](const D3D12_RESOURCE_DESC& a) {
+        return a.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D && a.DepthOrArraySize==1 &&
+               a.MipLevels==1 && a.SampleDesc.Count==1 && !(a.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    };
+    if (!plain(m) || !plain(d) || m.Format!=DXGI_FORMAT_R16G16_FLOAT ||
+        d.Format!=DXGI_FORMAT_R32G8X24_TYPELESS || m.Width!=d.Width || m.Height!=d.Height ||
+        m.Width!=mv.width || m.Height!=mv.height || d.Width!=z.width || d.Height!=z.height ||
+        m.Width%4 || m.Width>8192 || m.Height>8192 || mv.state!=read || z.state!=read) return false;
+
+    const int index=GetIndex();
+    if (index<0 || index>=BUFFER_COUNT) return false;
+    std::unique_lock<std::shared_mutex> lock(_resourceMutex[index]);
+    if (!_pairPipe) {
+        _pairFailed=true;
+        for (auto format : {DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R16_FLOAT}) {
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+            if (FAILED(_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,&support,sizeof(support))) ||
+                !(support.Support2&D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) return false;
+        }
+        static constexpr char shader[]=R"PAIR(
+Texture2D<float2> motion:register(t0);
+Texture2D<float> depth:register(t1);
+RWTexture2D<float2> motionOut:register(u0);
+RWTexture2D<float> depthOut:register(u1);
+[numthreads(8,8,1)]
+void main(uint3 t:SV_DispatchThreadID) {
+    uint w,h; motion.GetDimensions(w,h);
+    if(t.x>=w || t.y>=h) return;
+    motionOut[t.xy]=motion.Load(int3(t.xy,0));
+    depthOut[t.xy]=depth.Load(int3(t.xy,0));
+})PAIR";
+        D3D12_DESCRIPTOR_RANGE ranges[]={{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,0,0,0},
+                                         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,2,0,0,2}};
+        D3D12_ROOT_PARAMETER arg{};
+        arg.ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        arg.DescriptorTable={2,ranges};
+        D3D12_ROOT_SIGNATURE_DESC rs{1,&arg,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        Microsoft::WRL::ComPtr<ID3DBlob> sig,cs;
+        if (FAILED(D3D12SerializeRootSignature(&rs,D3D_ROOT_SIGNATURE_VERSION_1,&sig,nullptr)) ||
+            FAILED(_device->CreateRootSignature(0,sig->GetBufferPointer(),sig->GetBufferSize(),IID_PPV_ARGS(&_pairRoot))) ||
+            FAILED(D3DCompile(shader,sizeof(shader)-1,"paired-capture",nullptr,nullptr,"main","cs_5_0",0,0,&cs,nullptr))) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};
+        ps.pRootSignature=_pairRoot;
+        ps.CS={cs->GetBufferPointer(),cs->GetBufferSize()};
+        if (FAILED(_device->CreateComputePipelineState(&ps,IID_PPV_ARGS(&_pairPipe)))) return false;
+        _pairFailed=false;
+    }
+
+    auto& p=_pairs[index];
+    const DXGI_FORMAT formats[]={DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R16_FLOAT};
+    ID3D12Resource* inputs[]={mv.resource,z.resource};
+    if (!p.out[0] || p.out[0]->GetDesc().Width!=m.Width || p.out[0]->GetDesc().Height!=m.Height) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width=m.Width; desc.Height=m.Height;
+        desc.MipLevels=desc.DepthOrArraySize=desc.SampleDesc.Count=1;
+        desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        Microsoft::WRL::ComPtr<ID3D12Resource> fresh[2];
+        for(int i=0;i<2;++i) {
+            desc.Format=formats[i];
+            if (FAILED(_device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&desc,read,nullptr,IID_PPV_ARGS(&fresh[i]))))
+                return false;
+        }
+        p.release();
+        for(int i=0;i<2;++i) p.out[i]=fresh[i].Detach();
+    }
+    // Never rewrite a shader-visible descriptor still referenced by a submitted list.
+    if (!p.views || p.in[0].Get()!=inputs[0] || p.in[1].Get()!=inputs[1]) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,4,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+        ID3D12DescriptorHeap* views=nullptr;
+        if (FAILED(_device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&views)))) return false;
+        auto cpu=views->GetCPUDescriptorHandleForHeapStart();
+        const auto step=_device->GetDescriptorHandleIncrementSize(hd.Type);
+        for(int i=0;i<2;++i) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+            s.Format=i?DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:formats[0];
+            s.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            s.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D; s.Texture2D.MipLevels=1;
+            _device->CreateShaderResourceView(inputs[i],&s,cpu);
+            cpu.ptr+=step;
+            p.in[i]=inputs[i];
+        }
+        for(int i=0;i<2;++i) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+            u.Format=formats[i]; u.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
+            _device->CreateUnorderedAccessView(p.out[i],nullptr,&u,cpu);
+            cpu.ptr+=step;
+        }
+        DeferredRelease::Release(p.views);
+        p.views=views;
+    }
+    auto change=[&](D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b[2]{};
+        for(int i=0;i<2;++i) b[i].Transition={p.out[i],D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
+        if(cfg.barriers) cmd->ResourceBarrier(2,b);
+        else for(auto& v:b) cmd->ResourceBarrier(1,&v);
+    };
+    ScopedSkipHeapCapture skip{};
+    change(read,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cmd->SetDescriptorHeaps(1,&p.views);
+    cmd->SetComputeRootSignature(_pairRoot);
+    cmd->SetPipelineState(_pairPipe);
+    cmd->SetComputeRootDescriptorTable(0,p.views->GetGPUDescriptorHandleForHeapStart());
+    cmd->Dispatch(UINT((m.Width+7)/8),(m.Height+7)/8,1);
+    change(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,read);
+    mv.copy=p.out[0]; z.copy=p.out[1];
+    for(auto item:{mv,z}) {
+        item.resource=item.copy;
+        item.validity=FG_ResourceValidity::UntilPresent;
+        _frameResources[index][item.type]=item;
+        _planeTickets[index]=_proxy->TrackPlane(index,cmd,item.copy,item.type==FG_ResourceType::Depth);
+        SetResourceReady(item.type,index);
+    }
+    if (++_pairedHits%120==1) LOG_INFO("[NodixDual] paired captures={} slot={}",_pairedHits,index);
+    return true;
+}
+
 bool SuperMotionFG_Dx12::SetResource(Dx12Resource* inputResource)
 {
     if (inputResource == nullptr || inputResource->resource == nullptr)
@@ -960,7 +1105,29 @@ bool SuperMotionFG_Dx12::SetResource(Dx12Resource* inputResource)
             ResourceBarrier(inputResource->cmdList, copyOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST);
 
-        CopyResource(inputResource->cmdList, inputResource->resource, &copyOutput, inputResource->state);
+        const auto desc=inputResource->resource->GetDesc();
+        if (DualStartup().selective && inputResource->type==FG_ResourceType::Depth &&
+            _proxy && _proxy->HasGuidePlanes() && desc.Format==DXGI_FORMAT_R32G8X24_TYPELESS &&
+            desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.MipLevels==1 &&
+            desc.SampleDesc.Count==1 && desc.DepthOrArraySize==1)
+        {
+            // Subresource zero is depth. D3D12 requires a whole plane for depth/stencil copies.
+            constexpr auto src=D3D12_RESOURCE_STATE_COPY_SOURCE;
+            auto* cmd=inputResource->cmdList;
+            if (!CreateBufferResource(_device,inputResource->resource,D3D12_RESOURCE_STATE_COPY_DEST,&copyOutput)) {
+                _resourceCopy[fIndex][inputResource->type]=copyOutput;
+                return false;
+            }
+            D3D12_TEXTURE_COPY_LOCATION a{},b{};
+            a.Type=b.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            a.pResource=inputResource->resource; b.pResource=copyOutput;
+            ResourceBarrier(cmd,a.pResource,inputResource->state,src);
+            cmd->CopyTextureRegion(&b,0,0,0,&a,nullptr);
+            ResourceBarrier(cmd,a.pResource,src,inputResource->state);
+            if (++_selectiveHits%120==1) LOG_INFO("[NodixDual] depth-only copies={}",_selectiveHits);
+        }
+        else
+            CopyResource(inputResource->cmdList, inputResource->resource, &copyOutput, inputResource->state);
 
         if (copyOutput == nullptr)
         {

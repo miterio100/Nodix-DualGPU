@@ -4344,6 +4344,11 @@ static bool TakeBridgeColor(ID3D12Device* device)
     return true;
 }
 
+bool SuperMotionSwapChain::HasGuidePlanes() const
+{
+    return _relay && _engineReady && _relay->guidePlanesActive();
+}
+
 UINT64 SuperMotionSwapChain::TrackPlane(int slot,ID3D12GraphicsCommandList* cmd,ID3D12Resource* copy,bool depth)
 {
     return _relay && _engineReady ? PlaneTap::record(_relay,slot,cmd,copy,depth) : 0;

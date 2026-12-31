@@ -1,16 +1,22 @@
 #pragma once
-#include <atomic>
+#include "InputProbe.h"
 #include <algorithm>
 
 struct RelayTimeline {
-    static inline std::atomic<UINT64> starts[32]{};
-    static inline std::atomic<unsigned> cursor{0};
-    static inline std::atomic<UINT64> ends[32]{};
-    static void publish(UINT64 tick, UINT64 end) {
-        const auto i=cursor.fetch_add(1,std::memory_order_relaxed)%32;
-        starts[i].store(0);
-        ends[i].store(end);
-        starts[i].store(tick);
+    InputProbe probe;
+    struct Window { UINT64 input, captured, rr, stop; };
+    Window windows[32]{};
+    unsigned cursor=0, unmatched=0, ambiguous=0;
+    double beforeInput=0, inputGpu=0, prepGpu=0, afterRR=0;
+    void collect(UINT64 hz) {
+        if (!pre || !hz) return;
+        probe.collect([&](const UINT64* t,const InputProbe::Entry& e) {
+            windows[cursor++%32]={t[0],t[1],t[2],t[3]};
+            if (cursor%120==1)
+                LOG_INFO("[NodixDual] GPU input sample={} list={} batch={} lastTrackedPSO={} fence={} captureMs={} prepMs={} evalMs={}",
+                         e.serial,reinterpret_cast<uintptr_t>(e.list),e.batch,e.pso,e.fence,
+                         (t[1]-t[0])*1000./hz,(t[2]-t[1])*1000./hz,(t[3]-t[2])*1000./hz);
+        });
     }
     bool overlap=false, pre=false, calibrated=false;
     UINT64 directTick=0,copyTick=0,lastA=0,lastB=0;
@@ -33,17 +39,23 @@ struct RelayTimeline {
     void sample(UINT64 begin,UINT64 end,UINT64 freq,UINT64 copyFreq) {
         UINT64 first=end, finish=0;
         if (pre) {
-            for(unsigned i=0;i<32;i++) {
-                const auto t=starts[i].load();
-                const auto stop=ends[i].load();
-                if(t>=begin && t<first && stop>t && stop<=end && starts[i].load()==t) {
-                    first=t; finish=stop;
-                }
+            const Window* match=nullptr;
+            unsigned n=0;
+            for(const auto& w:windows) {
+                if (w.input>=begin && w.stop<=end && w.stop>w.rr) { ++n; match=&w; }
             }
-            if(first<end) {
-                preSum+=double(first-begin)*1000.0/freq;
+            if (n==1) {
+                first=match->rr; finish=match->stop;
+                const double ms=1000.0/freq;
+                beforeInput+=(match->input-begin)*ms;
+                inputGpu+=(match->captured-match->input)*ms;
+                prepGpu+=(first-match->captured)*ms;
+                afterRR+=(end-finish)*ms;
+                preSum+=(first-begin)*ms;
+                rrDuration+=(finish-first)*ms;
                 ++preN;
-            }
+            } else if (n) ++ambiguous;
+            else ++unmatched;
         }
         // Compare the previous export with the NEXT game frame interval.
         // This is a wall-time intersection, not a measure of shader occupancy.
@@ -63,7 +75,7 @@ struct RelayTimeline {
         tailSum+=active(b,y);
         if (finish) {
             rrOverlap+=active((double(first)-double(directTick))*scale,(double(finish)-double(directTick))*scale);
-            rrDuration+=double(finish-first)*scale;
+
             ++rrN;
         }
         ++overlapN;
@@ -72,11 +84,19 @@ struct RelayTimeline {
         if (overlap || pre)
             LOG_INFO("[DualGPU] timeline ms preDLSS={} n={} COPY during next game interval={} past interval={} n={} (-1 unavailable)",
                 preN?preSum/preN:-1.0,preN,overlapN?overlapSum/overlapN:-1.0,overlapN?tailSum/overlapN:-1.0,overlapN);
+        if (pre) {
+            LOG_INFO("[NodixDual] DIRECT intervals ms beforeInputsInclIdle={} capture={} preparation={} eval={} afterEvalInclIdle={} valid={} missing={} ambiguous={} probeLossTotal={}",
+                     preN?beforeInput/preN:-1.,preN?inputGpu/preN:-1.,preN?prepGpu/preN:-1.,
+                     preN?rrDuration/preN:-1.,preN?afterRR/preN:-1.,preN,unmatched,ambiguous,probe.missed.load());
+            beforeInput=inputGpu=prepGpu=afterRR=0;
+            unmatched=ambiguous=0;
+        }
         if (pre && overlap) {
             LOG_INFO("[DualGPU] measured SR/RR window ms={} concurrent COPY ms={} matched={} (-1 unavailable)",
-                rrN?rrDuration/rrN:-1.0,rrN?rrOverlap/rrN:-1.0,rrN);
+                preN?rrDuration/preN:-1.0,rrN?rrOverlap/rrN:-1.0,rrN);
             rrDuration=rrOverlap=0; rrN=0;
         }
+        rrDuration=0;
         preSum=overlapSum=tailSum=0; preN=overlapN=0;
     }
 };

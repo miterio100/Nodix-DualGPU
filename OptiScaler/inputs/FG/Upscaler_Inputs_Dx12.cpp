@@ -156,9 +156,10 @@ void UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSD
         if (InParameters->Get(NVSDK_NGX_Parameter_MotionVectors, &paramVelocity) != NVSDK_NGX_Result_Success)
             InParameters->Get(NVSDK_NGX_Parameter_MotionVectors, (void**) &paramVelocity);
 
+        Dx12Resource velocity {};
         if (paramVelocity != nullptr)
         {
-            Dx12Resource setResource {};
+            auto& setResource = velocity;
             setResource.type = FG_ResourceType::Velocity;
             setResource.cmdList = commandList;
             setResource.resource = paramVelocity;
@@ -176,15 +177,27 @@ void UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSD
                 setResource.width = feature->TargetWidth();
                 setResource.height = feature->TargetHeight();
             }
-
-            fg->SetResource(&setResource);
         }
 
         ID3D12Resource* paramDepth = nullptr;
         if (InParameters->Get(NVSDK_NGX_Parameter_Depth, &paramDepth) != NVSDK_NGX_Result_Success)
             InParameters->Get(NVSDK_NGX_Parameter_Depth, (void**) &paramDepth);
 
-        if (paramDepth != nullptr)
+        bool paired = false;
+        if (paramVelocity && paramDepth && !Config::Instance()->FGEnableDepthScale.value_or_default())
+        {
+            Dx12Resource depth {};
+            depth.type = FG_ResourceType::Depth;
+            depth.cmdList = commandList;
+            depth.resource = paramDepth;
+            depth.width = feature->RenderWidth();
+            depth.height = feature->RenderHeight();
+            depth.state = (D3D12_RESOURCE_STATES) Config::Instance()->DepthResourceBarrier.value_or(
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            paired = fg->CapturePair(velocity, depth);
+        }
+        if (!paired && paramVelocity) fg->SetResource(&velocity);
+        if (!paired && paramDepth != nullptr)
         {
             auto done = false;
 

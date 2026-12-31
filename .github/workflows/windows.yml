@@ -49,6 +49,12 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fxc.FullName /T cs_5_0 /E main /D DECODE=1 /Fo "$path.dec" $path
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $paired = Get-Content OptiScaler/framegen/supermotion/SuperMotionFG_Dx12.cpp -Raw
+          $capture = [regex]::Match($paired, '(?s)R"PAIR\((.*?)\)PAIR"')
+          if (!$capture.Success) { throw "Missing paired capture shader" }
+          $capture.Groups[1].Value | Set-Content $path -Encoding ascii
+          & $fxc.FullName /T cs_5_0 /E main /Fo "$path.paired" $path
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $pack = Get-Content OptiScaler/framegen/supermotion/PackGuides.inl -Raw
           $guide = [regex]::Match($pack, '(?s)R"GUIDE\((.*?)\)GUIDE"')
           if (!$guide.Success) { throw "Missing guide shader" }

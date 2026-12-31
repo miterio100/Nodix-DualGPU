@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "../framegen/supermotion/InputProbe.h"
 #include "Util.h"
 #include "Config.h"
 
@@ -1095,9 +1096,13 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
     state.currentFeature = feature;
 
     // Prepare upscaling inputs
+    const bool measureInputs=InputProbe::active.load() &&
+        (feature->GetUpscalerType()==Upscaler::DLSS || feature->GetUpscalerType()==Upscaler::DLSSD);
+    if (measureInputs) InputProbe::mark(InCmdList,0);
     UpscalerInputsDx12::UpscaleStart(InCmdList, InParameters, feature);
     FSR3FG::SetUpscalerInputs(InCmdList, InParameters, feature);
     XeFGInputs::SetUpscalerInputs(InCmdList, InParameters, feature);
+    if (measureInputs) InputProbe::mark(InCmdList,1);
 
     // Evaluate the feature
     bool evalSuccess = false;

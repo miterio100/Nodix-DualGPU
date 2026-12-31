@@ -5,7 +5,22 @@
         Wire4090::Frame layout;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[2]{};
         UINT64 ticket=0, upload=0, retired=0, bytes=0;
-    } exports[Count];
+    } exports[Count+1];
+    unsigned exportCount=Count;
+    bool adaptivePcie=false, stripeActive=false, batchTransitions=false;
+    double dmaAverage=0;
+    unsigned dmaSamples=0, striped=0, slotStalls=0, extraSlots=0;
+    // Use only retired COPY timestamps. A missing sample keeps the unsplit path.
+    void observeUpload(Slot& s) {
+        if (!adaptivePcie || !s.planeSample) return;
+        const double ms=s.uploadTime.read();
+        if (!(ms>0 && ms<100)) return;
+        dmaAverage=dmaSamples ? dmaAverage+(ms-dmaAverage)/8.0 : ms;
+        if (++dmaSamples%12==0) {
+            if (dmaAverage>1.35) stripeActive=true;
+            else if (dmaAverage<1.05) stripeActive=false;
+        }
+    }
     bool planes=false, advance=false, releaseEarly=false, splitPlanes=false, decodeEarly=false;
     Ptr<ID3D12CommandQueue> receiver;
     ID3D12CommandQueue* producerQueue=nullptr;
@@ -31,7 +46,9 @@
     unsigned planeSamples=0;
     void readPlanes(Slot& s) {
         if (!s.planeSample) return;
+        observeUpload(s);
         s.planeSample=false;
+        if (!profile) return;
         colourDma.record(s.uploadTime); guideFetch.record(s.guideTime);
         if (receiver) colourFetch.record(s.colorTime);
         guideDecode.record(s.decodeTime);
@@ -46,7 +63,9 @@
     bool initPlanes() {
         const auto& cfg=DualStartup();
         advance=enabled("NODIX_EARLY_AUX_DMA") || cfg.earlyGuide;
-        releaseEarly=enabled("NODIX_EARLY_SLOT_RELEASE");
+        releaseEarly=enabled("NODIX_EARLY_SLOT_RELEASE") || cfg.independent;
+        if (cfg.independent) exportCount=Count+1;
+        batchTransitions=cfg.barriers;
         splitPlanes=enabled("NODIX_SPLIT_PLANE_FENCE");
         decodeEarly=enabled("NODIX_EARLY_GUIDE_DECODE");
         const bool copy=enabled("NODIX_RECEIVER_COPY_QUEUE");
@@ -81,7 +100,10 @@
         auto fencePair=[&](Ptr<ID3D12Fence>& a,Ptr<ID3D12Fence>& b) {
             return SUCCEEDED(game->CreateFence(0,sharedFlags,IID_PPV_ARGS(&a))) && share(a.Get(),b);
         };
-        chunkColor=copy && cfg.chunks && fencePair(stripeReady,stripeOpen);
+        chunkColor=copy && (cfg.chunks || cfg.adaptive) && fencePair(stripeReady,stripeOpen);
+        adaptivePcie=chunkColor && cfg.adaptive;
+        LOG_INFO("[NodixDual] paired={} selective={} barriers={} adaptivePCIe={} independent={} exportSlots={}",
+                 cfg.paired,cfg.selective,batchTransitions,adaptivePcie,cfg.independent,exportCount);
         paceUploads=copy && cfg.schedulePcie && fencePair(credit,creditWriter);
         if (chunkColor) splitPlanes=true;
         LOG_INFO("[NodixDual] directGuide={} fused={} early={} chunks={} schedule={} timing={}",
@@ -99,7 +121,7 @@
                 a.DepthOrArraySize==1 && a.MipLevels==1 && !(a.Width%4) && a.Width<=8192 && a.Height<=8192;
         };
         return plain(m) && plain(d) && m.Format==DXGI_FORMAT_R16G16_FLOAT &&
-            d.Format==DXGI_FORMAT_R32G8X24_TYPELESS && !(d.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+            (d.Format==DXGI_FORMAT_R32G8X24_TYPELESS || (DualStartup().paired && d.Format==DXGI_FORMAT_R16_FLOAT)) && !(d.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
     }
     bool stage(PlaneExport& job,Texture* mv,Texture* z,UINT64 ticket) {
         auto& g=job.gpu;
@@ -190,7 +212,11 @@
         auto a=planeDone->GetCompletedValue(), b=retirement()->GetCompletedValue();
         if (a==UINT64_MAX || b==UINT64_MAX) return nullptr;
         PlaneExport* best=nullptr;
-        for (auto& j:exports) if (j.upload<=a && j.retired<=b && (!best || best->upload>j.upload)) best=&j;
+        for (unsigned i=0;i<exportCount;++i) {
+            auto& j=exports[i];
+            if (j.upload<=a && j.retired<=b && (!best || best->upload>j.upload)) best=&j;
+        }
+        if (best==&exports[Count]) ++extraSlots;
         return best;
     }
     void ahead(Texture* mv,Texture* z,UINT64 ticket) {
@@ -209,7 +235,8 @@
         if (!job) {
             job=available();
             if (!job) {
-                job=&exports[uploadId%Count];
+                ++slotStalls;
+                job=&exports[uploadId%exportCount];
                 if (!complete(planeDone.Get(),job->upload,lastError) ||
                     !complete(retirement(),job->retired,lastError)) return false;
             }
@@ -229,7 +256,12 @@
         }
         // Different resources for simultaneous cross-adapter reads and writes.
         // Fences cover the first stripe and the complete frame independently.
-        const UINT64 cut=chunkColor ? ((colorBytes/2)&~UINT64(65535)) : 0;
+        // Move the first stripe to receiver COPY sooner on a slow link.
+        // Keep the fixed half split for the legacy chunks-only experiment.
+        const bool splitNow=chunkColor && (DualStartup().chunks || stripeActive);
+        const UINT divisor=adaptivePcie && stripeActive && dmaAverage>1.8 ? 3u : 2u;
+        const UINT64 cut=splitNow ? ((colorBytes/divisor)&~UINT64(65535)) : 0;
+        if (cut) ++striped;
         const UINT64 head=cut?cut:colorBytes;
         if (cut && (!reserve(s.tail,colorBytes-cut,false,true) ||
             !s.sendTail.begin(game.Get(),lastError,D3D12_COMMAND_LIST_TYPE_COPY) ||
@@ -253,7 +285,7 @@
         if(s.queries) out->EndQuery(s.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
         if(s.copyQueries) s.copy.list->EndQuery(s.copyQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
         s.packTime.start(game.Get(),producerQueue,out);
-        s.uploadTime.start(game.Get(),copier.Get(),s.copy.list.Get());
+        s.uploadTime.start(game.Get(),copier.Get(),s.copy.list.Get(),adaptivePcie);
         s.guideTime.start(neural.Get(),down,s.download.list.Get());
         if(receiver)s.colorTime.start(neural.Get(),down,s.fetchColor.list.Get());
         transition(out,tex.pResource,common,src);
@@ -292,14 +324,37 @@
         };
         readPlane(in,receiver?s.colorIn.Get():s.buffer[1].Get(),s.local[0].Get(),color,common);
         s.decodeTime.start(neural.Get(),consumer,decode);
-        transition(decode,s.guideIn.Get(),common,read);
-        transition(decode,s.guideOut.Get(),common,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (batchTransitions) {
+            D3D12_RESOURCE_BARRIER b[2]{};
+            b[0].Transition={s.guideIn.Get(),0,common,read};
+            b[1].Transition={s.guideOut.Get(),0,common,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            decode->ResourceBarrier(2,b);
+        } else {
+            transition(decode,s.guideIn.Get(),common,read);
+            transition(decode,s.guideOut.Get(),common,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
         codec.decoder.run(decode,s.guideIn.Get(),s.guideOut.Get(),job->layout,false);
-        transition(decode,s.guideOut.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,src);
-        for (int i=0;i<2;i++) readPlane(decode,s.guideOut.Get(),s.local[i+1].Get(),job->fp[i],read);
+        if (batchTransitions) {
+            D3D12_RESOURCE_BARRIER b[3]{};
+            b[0].Transition={s.guideOut.Get(),0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,src};
+            for(int i=0;i<2;++i) b[i+1].Transition={s.local[i+1].Get(),0,read,D3D12_RESOURCE_STATE_COPY_DEST};
+            decode->ResourceBarrier(3,b);
+            for(int i=0;i<2;++i) {
+                D3D12_TEXTURE_COPY_LOCATION a{},dest{};
+                a.pResource=s.guideOut.Get(); a.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                a.PlacedFootprint=job->fp[i];
+                dest.pResource=s.local[i+1].Get(); dest.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                decode->CopyTextureRegion(&dest,0,0,0,&a,nullptr);
+                b[i+1].Transition={dest.pResource,0,D3D12_RESOURCE_STATE_COPY_DEST,read};
+            }
+            decode->ResourceBarrier(2,b+1);
+        } else {
+            transition(decode,s.guideOut.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,src);
+            for (int i=0;i<2;i++) readPlane(decode,s.guideOut.Get(),s.local[i+1].Get(),job->fp[i],read);
+        }
         s.decodeTime.end(decode);
         s.traced=stages();
-        s.planeSample=profile;
+        s.planeSample=profile || adaptivePcie;
         nrMotion=nullptr;
         if (!motion(s,data) || RELAY_FAILED(out->Close()) || RELAY_FAILED(s.copy.list->Close()) ||
             RELAY_FAILED(s.download.list->Close()) || RELAY_FAILED(in->Close()) ||
@@ -354,6 +409,8 @@
         if (RELAY_FAILED(consumer->Signal(consumed.Get(),seq))) return false;
         s.mark=seq;
         if (usedPlanes%120==1) {
+            LOG_INFO("[NodixDual] dmaEWMA={} samples={} striped={} extraSlotUses={} slotStalls={} batchBarriers={}",
+                     dmaAverage,dmaSamples,striped,extraSlots,slotStalls,batchTransitions);
             LOG_INFO("[NodixDual] plane frame={} colour={} head={} guideBytes={} creditWaits={} earlyHits={} directHits={} fusedHits={}",
                      seq,colorBytes,head,bytes,gatedExports,hits,directHits,fusedHits);
             LOG_INFO("[DualGPU] plane frames={} prePresentHits={} noFreeSlot={} payload={} releaseEarly={} separateWait={} decodeEarly={}",

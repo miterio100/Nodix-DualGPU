@@ -1,5 +1,5 @@
 #include <pch.h>
-#include "../framegen/supermotion/RelayTimeline.h"
+#include "../framegen/supermotion/InputProbe.h"
 
 #include <functional>
 #include <vector>
@@ -379,6 +379,7 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
                                           edited != originalColor);
     }
 
+    InputProbe::mark(InCommandList,2);
     UpscalerTime->Start(InCommandList);
 
     _barrierTransitions.clear();
@@ -401,6 +402,7 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     }
 
     UpscalerTime->End(InCommandList);
+    InputProbe::mark(InCommandList,3);
 
     SetUpscalerResource_Dx12(InParameters, NVSDK_NGX_Parameter_Output, paramOutput);
 
@@ -476,10 +478,6 @@ std::optional<double> IFeature_Dx12::ReadUpscalerTime(void* commandQueueVoid)
         return (GetEnvironmentVariableA("NODIX_PRE_DLSS",v,sizeof(v))==1 && v[0]=='1') ||
                (GetEnvironmentVariableA("NODIX_PROFILE_COPY",v,sizeof(v))==1 && v[0]=='1');
     }();
-    if (preDlss && lastUpscalerTime && Config::Instance()->DualGpu5080.value_or_default() &&
-        (GetUpscalerType()==Upscaler::DLSS || GetUpscalerType()==Upscaler::DLSSD) &&
-        commandQueue->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT)
-        RelayTimeline::publish(UpscalerTime->LastStart(),UpscalerTime->LastEnd());
     static const bool report4090 = [] {
         char flag[2]{};
         return GetEnvironmentVariableA("NODIX_4090_TIMING",flag,sizeof(flag))==1 && flag[0]=='1';

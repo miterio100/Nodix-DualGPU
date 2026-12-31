@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "../framegen/supermotion/InputProbe.h"
 #include "D3D12_Hooks.h"
 #include "Sampler_Overrides.h"
 
@@ -456,6 +457,7 @@ static void RecordPipelineState(ID3D12GraphicsCommandList* commandList, ID3D12Pi
         return;
     }
 
+    InputProbe::pipeline(commandList,pPipelineState);
     GetCmdListState(commandList, true)->pipelineState = pPipelineState;
 }
 

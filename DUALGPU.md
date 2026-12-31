@@ -653,3 +653,29 @@ guide packing, guide export, colour export, both fetches and decode. An unavaila
 timestamp reads -1. PreDLSS is elapsed time from the end of the prior producer
 submission to the next matched DLSS start, including idle time. Do not add
 overlapping spans or treat them as guaranteed savings.
+
+## Pre-DLSS experiments
+
+Use Test-DualGPU.ps1 -Executable <path> -InputProfile Base -Preview. Replace
+Base with Paired, Selective, Barriers, Adaptive, Slots or All. The script keeps
+Transfer Overlap, Receiver COPY and 100/70/70 and clears the previous five PCIe
+experiments. Keep menu scale overrides disabled when using the scripted profiles.
+The five new options are off by default. Save and restart for INI/menu changes.
+
+| [NodixDual] key | One-run override | Effect |
+|---|---|---|
+| PairedCapture | NODIX_PAIRED_CAPTURE | One compute dispatch during ValidNow for matching full-size R16G16 motion and R32G8X24 depth. Writes private R16G16 and R16_FLOAT snapshots. Check paired captures. |
+| SelectiveCopy | NODIX_SELECTIVE_COPY | Copy depth plane 0 only on the ordinary depth path. Paired capture already skips stencil, so this applies to fallback frames in All. |
+| BatchBarriers | NODIX_BATCH_BARRIERS | Combine independent transitions around receiver decode and optional paired capture. |
+| AdaptivePcie | NODIX_ADAPTIVE_PCIE | Retired colour COPY timestamps drive stripe selection every 12 samples with 1.35/1.05 ms hysteresis. Missing timestamps leave unsplit copy. |
+| IndependentSlots | NODIX_INDEPENDENT_SLOTS | Add a fourth guide export on demand. Retire after sender and receiver copies, preserving the consumer's private history. |
+
+NODIX_PROFILE_COPY=1 enables queue instrumentation. DIRECT intervals require a
+single complete evaluation between neighbouring export markers. Read only
+fence-completed data. beforeInputsInclIdle and afterEvalInclIdle include gaps
+in GPU work. capture covers FG input setup. preparation ends at the upscaler
+timer. eval includes its timer commands. These intervals are elapsed GPU
+timestamps, not shader occupancy or input-to-display latency. Missing or
+ambiguous samples are counted separately. lastTrackedPSO is a process-local
+identifier when the extended state hook is active, zero otherwise. It does
+not label individual draws. Compare all profiles with the same tracing settings.

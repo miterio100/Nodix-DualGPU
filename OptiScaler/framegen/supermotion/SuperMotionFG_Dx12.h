@@ -7,6 +7,16 @@
 class SuperMotionFG_Dx12 : public virtual IFGFeature_Dx12
 {
   private:
+    struct PairSlot {
+        Microsoft::WRL::ComPtr<ID3D12Resource> in[2];
+        ID3D12Resource* out[2]{};
+        ID3D12DescriptorHeap* views=nullptr;
+        void release();
+    } _pairs[BUFFER_COUNT];
+    ID3D12RootSignature* _pairRoot=nullptr;
+    ID3D12PipelineState* _pairPipe=nullptr;
+    bool _pairFailed=false;
+    unsigned _pairedHits=0, _selectiveHits=0;
     UINT64 _planeTickets[BUFFER_COUNT]{};
     SuperMotionSwapChain* _proxy = nullptr;
     ID3D12CommandQueue* _computeQueue = nullptr;
@@ -81,6 +91,7 @@ class SuperMotionFG_Dx12 : public virtual IFGFeature_Dx12
 
     bool Present() override final;
 
+    bool CapturePair(Dx12Resource mv, Dx12Resource z) override;
     bool SetResource(Dx12Resource* inputResource) override final;
     void SetCommandQueue(FG_ResourceType type, ID3D12CommandQueue* queue) override final;
 
