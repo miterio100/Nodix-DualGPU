@@ -2,6 +2,7 @@
 // its fence retires. Output and metering textures stay on this queue.
 #include "meter.generated.h"
 #include "compose.generated.h"
+#include "probe.generated.h"
 
 struct NrLook {
     ID3D12Resource *out=nullptr, *exposure=nullptr;
@@ -12,7 +13,14 @@ struct NrLook {
     UINT w=0,h=0;
     ULONGLONG last=0;
 
+    ID3D12Resource* sceneOut=nullptr;
+#include "Inspect.inl"
     void clear() {
+        if (sceneOut) sceneOut->Release();
+        if (probe) probe->Release();
+        if (previewTex) previewTex->Release();
+        if (deltaTex) deltaTex->Release();
+        if (readback) readback->Release();
         if (out) out->Release();
         if (exposure) exposure->Release();
         if (views) views->Release();
@@ -36,10 +44,10 @@ struct NrLook {
             args[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             args[0].DescriptorTable={2,ranges};
             args[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            args[1].Constants={0,0,16};
+            args[1].Constants={0,0,32};
             D3D12_ROOT_SIGNATURE_DESC rs{2,args,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
             Microsoft::WRL::ComPtr<ID3DBlob> blob;
-            D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,12*GpuCore::kRing,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+            D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,48*GpuCore::kRing,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
             if (FAILED(D3D12SerializeRootSignature(&rs,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
                 FAILED(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root))) ||
                 FAILED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&views)))) return false;
@@ -58,12 +66,21 @@ struct NrLook {
     }
 
     ID3D12Resource* compose(UINT mode,bool reset) {
+        const bool native=lfHdr.native_pq && lfHdr.keep && lfCap.bridge12 &&
+            lfCap.bridge12->GetDesc().Width==w && lfCap.bridge12->GetDesc().Height==h;
+        if (native && !sceneOut)
+            sceneOut=MakeTex(w,h,DXGI_FORMAT_R16G16B16A16_FLOAT,true,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const bool hdr=native && sceneOut;
+        if (LiveNr::hdrActive.exchange(hdr)!=hdr || reset)
+            Trace("[NR-HDR] look=%u linearFP16=%d compare=%u",mode,int(hdr),captured);
+        LiveNr::previewActive=captured;
+        finishInspect();
         auto* cmd=lfCore.cmd;
         auto* dev=lfCore.device;
         const auto step=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         auto cpu=views->GetCPUDescriptorHandleForHeapStart();
         auto gpu=views->GetGPUDescriptorHandleForHeapStart();
-        const UINT offset=UINT(lfCore.ring_slot)*12*step;
+        const UINT offset=UINT(lfCore.ring_slot)*48*step;
         cpu.ptr+=offset;
         gpu.ptr+=offset;
         auto srv=[&](ID3D12Resource* t,DXGI_FORMAT nullFmt=DXGI_FORMAT_R8G8B8A8_UNORM) {
@@ -79,7 +96,8 @@ struct NrLook {
         };
         const bool automatic=LiveNr::meter.load();
         srv(g.source_copy); srv(nullptr); srv(nullptr,DXGI_FORMAT_R32_FLOAT); srv(nullptr); srv(nullptr); uav(exposure);
-        srv(g.source_copy); srv(g.result); srv(nullptr); srv(nullptr); srv(automatic?exposure:nullptr,DXGI_FORMAT_R32G32B32A32_FLOAT); uav(out);
+        srv(g.source_copy); srv(g.result); srv(hdr?lfCap.bridge12:nullptr); srv(captured?previewTex:nullptr);
+        srv(automatic?exposure:nullptr,DXGI_FORMAT_R32G32B32A32_FLOAT); uav(hdr?sceneOut:out);
         cmd->SetDescriptorHeaps(1,&views);
         cmd->SetComputeRootSignature(root);
         if (automatic) {
@@ -100,22 +118,40 @@ struct NrLook {
         D3D12_RESOURCE_BARRIER transitions[]={Barrier(g.result,write,read),Barrier(exposure,write,read)};
         const UINT count=automatic?2u:1u;
         cmd->ResourceBarrier(count,transitions);
+        if (hdr) {
+            auto b=Barrier(lfCap.bridge12,D3D12_RESOURCE_STATE_COMMON,read);
+            cmd->ResourceBarrier(1,&b);
+        }
         gpu.ptr+=UINT64(6)*step;
         cmd->SetPipelineState(look);
         cmd->SetComputeRootDescriptorTable(0,gpu);
         struct Shape {
             UINT width,height,mode,pad;
             float amount,colour,detail,tone,split,pad2,ev,automatic;
-        } shape{w,h,mode,0,
+            float highlights,shadows,divider,reserved;
+            UINT pw,ph,pass,pad3;
+            float halo,brighten,darken,hue,chroma,low,mid,high,up,down,limit,pad4;
+        } shape{w,h,mode,UINT(hdr),
                 LiveNr::strength.load()*.01f,LiveNr::colour.load()*.01f,
                 LiveNr::detail.load()*.01f,LiveNr::tone.load()*.01f,
-                LiveNr::split.load()*.01f,0.f,
-                LiveNr::exposure.load()*.01f,automatic ? 0.5f : 0.f};
-        static_assert(sizeof(shape)==48);
-        cmd->SetComputeRoot32BitConstants(1,12,&shape,0);
+                LiveNr::split.load()*.01f,lfHdr.paper_white,
+                LiveNr::exposure.load()*.01f,automatic ? 0.5f : 0.f,
+                LiveNr::highlights.load()*.01f,LiveNr::shadows.load()*.01f,
+                LiveNr::divider.load()*.01f,0.f,pw,ph,captured,0,
+                LiveNr::halo.load()*.01f,LiveNr::brighten.load()*.01f,LiveNr::darken.load()*.01f,LiveNr::hue.load()*.01f,
+                LiveNr::saturation.load()*.01f,LiveNr::lowBand.load()*.01f,LiveNr::midBand.load()*.01f,LiveNr::highBand.load()*.01f,
+                LiveNr::maxUp.load()*.01f,LiveNr::maxDown.load()*.01f,LiveNr::maxChroma.load()*.01f,0.f};
+        static_assert(sizeof(shape)==128);
+        cmd->SetComputeRoot32BitConstants(1,32,&shape,0);
         cmd->Dispatch((w+7)/8,(h+7)/8,1);
         for(auto& b:transitions) std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
         cmd->ResourceBarrier(count,transitions);
+        if (hdr) {
+            auto b=Barrier(lfCap.bridge12,read,D3D12_RESOURCE_STATE_COMMON);
+            cmd->ResourceBarrier(1,&b);
+            // The FG motion check keeps its 8-bit proxy. Only HDR composition reads sceneOut.
+            return g.result;
+        }
         return out;
     }
 };

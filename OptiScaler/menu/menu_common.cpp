@@ -5683,7 +5683,7 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
         ImGui::SeparatorText("Colour after NR  /  Auto");
         ImGui::TextWrapped("HDR10 follows the game's PQ output. Colour edits are combined with the original HDR frame.");
         int look=std::clamp(config->DualLook.value_or_default(),0,2);
-        const char* looks[]={"Native (no extra shader)","RenoDX - NODIX luminance and colour","GITC - tone and detail"};
+        const char* looks[]={"Native (no extra shader)","RenoDX - luminance and colour","GITC - tone and detail"};
         if (ImGui::Combo("Composition",&look,looks,3)) config->DualLook=look;
         const auto edited=LiveNr::snapshot(config);
         const bool refresh=ImGui::Button("Refresh / retry");
@@ -5710,22 +5710,90 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
                 else ImGui::Text("Pass %u   %u x %u   (%.1f%% x %.1f%%)",i+1,w,h,100.0*w/ow,100.0*h/oh);
             }
         }
+        auto slider=[](const char* label, std::atomic<int>& item,int lo,int hi) {
+            int n=item.load();
+            if(ImGui::SliderInt(label,&n,lo,hi,"%d",ImGuiSliderFlags_AlwaysClamp)) item=n;
+        };
+        auto flag=[](const char* label,std::atomic<bool>& setting) {
+            bool on=setting.load();
+            if (ImGui::Checkbox(label,&on)) setting=on;
+        };
+        ImGui::SeparatorText("NR controls / this session");
+        flag("Override DLSS NR parameters",LiveNr::overrideNr);
+        if (LiveNr::overrideNr.load()) {
+            ImGui::BeginDisabled(!config->DualUseMenu.value_or_default());
+            slider("Model intensity (%)",LiveNr::intensity,0,100);
+            slider("First pass tone (%)",LiveNr::localTone,0,200);
+            slider("Later pass tone (%)",LiveNr::refinement,0,200);
+            slider("Local structure (%)",LiveNr::structure,0,200);
+            slider("Skin structure (%)",LiveNr::skin,-100,250);
+            ImGui::EndDisabled();
+        }
         if (look) {
-            auto slider=[](const char* label, std::atomic<int>& item,int lo,int hi) {
-                int n=item.load();
-                if(ImGui::SliderInt(label,&n,lo,hi,"%d",ImGuiSliderFlags_AlwaysClamp)) item=n;
-            };
-            ImGui::TextDisabled("Live adjustments (this session)");
+            ImGui::SeparatorText("HDR and colour / this session");
+            ImGui::TextUnformatted(LiveNr::hdrActive.load() ?
+                "HDR10 PQ > Linear FP16 > HDR10 PQ" : "SDR proxy composition / waiting for native HDR10");
+            if (LiveNr::hdrActive.load()) {
+                slider("Highlight protection (%)",LiveNr::highlights,0,100);
+                slider("Shadow protection (%)",LiveNr::shadows,0,100);
+            }
             slider("Strength (%)",LiveNr::strength,0,150);
             slider("Colour (%)",LiveNr::colour,0,100);
             if (look==2) {
                 slider("Tone (%)",LiveNr::tone,0,150);
                 slider("Detail (%)",LiveNr::detail,0,150);
+                if (ImGui::TreeNode("GITC / tonal range and colour")) {
+                    slider("Halo suppression (%)",LiveNr::halo,0,100);
+                    slider("Brightening (%)",LiveNr::brighten,0,200);
+                    slider("Darkening (%)",LiveNr::darken,0,200);
+                    slider("Chroma (%)",LiveNr::saturation,0,200);
+                    slider("Hue change (%)",LiveNr::hue,0,200);
+                    slider("Shadow edits (%)",LiveNr::lowBand,0,200);
+                    slider("Midtone edits (%)",LiveNr::midBand,0,200);
+                    slider("Highlight edits (%)",LiveNr::highBand,0,200);
+                    ImGui::TextDisabled("Soft limits (0 disables each optional limit)");
+                    slider("Brighten (1/100 EV)",LiveNr::maxUp,0,400);
+                    slider("Darken (1/100 EV)",LiveNr::maxDown,0,400);
+                    slider("Chroma limit (x0.01)",LiveNr::maxChroma,0,100);
+                    ImGui::TreePop();
+                }
             }
             bool meter=LiveNr::meter.load();
             if (ImGui::Checkbox("Auto exposure",&meter)) LiveNr::meter=meter;
             slider("Exposure (1/100 EV)",LiveNr::exposure,-200,200);
-            slider("Native NR on left (%)",LiveNr::split,0,100);
+            slider("Bypass look on left (%)",LiveNr::split,0,100);
+            ImGui::SeparatorText("Pass comparison / this session");
+            int selected=LiveNr::preview.load();
+            const char* items[]={"Off","Pass 1","Pass 2","Pass 3","Pass 4","Pass 5","Pass 6"};
+            if (ImGui::Combo("Raw NR on left",&selected,items,7)) LiveNr::preview=selected;
+            if (selected) {
+                slider("Preview width (%)",LiveNr::divider,0,100);
+                ImGui::TextWrapped("Left shows the selected pass before local SR and colour grading. Right shows final output. Preview adds a GPU copy.");
+                if (int(LiveNr::previewActive.load())!=selected)
+                    ImGui::TextDisabled("Selected pass unavailable or pending");
+            }
+            flag("Measure input vs output per pass",LiveNr::measure);
+            if (LiveNr::measure.load()) {
+                ImGui::TextWrapped("Absolute RGB difference in model space. 4096 samples every 30 frames. Includes resampling effects.");
+                const auto ready=LiveNr::samplesReady.load();
+                if (!ready) ImGui::TextDisabled("Waiting for samples");
+                for (unsigned i=0;i<ready && i<6;++i)
+                    ImGui::Text("Pass %u   RGB mean %.3f%%   Channel peak %.3f%%",i+1,
+                        LiveNr::meanDelta[i].load(),LiveNr::peakDelta[i].load());
+            }
+            if (ImGui::Button("Reset live controls")) {
+                LiveNr::overrideNr=false;
+                LiveNr::intensity=100; LiveNr::localTone=100; LiveNr::refinement=0;
+                LiveNr::structure=100; LiveNr::skin=0;
+                LiveNr::highlights=75; LiveNr::shadows=50;
+                LiveNr::halo=45; LiveNr::brighten=100; LiveNr::darken=100;
+                LiveNr::saturation=100; LiveNr::hue=100;
+                LiveNr::lowBand=100; LiveNr::midBand=100; LiveNr::highBand=100;
+                LiveNr::maxUp=0; LiveNr::maxDown=0; LiveNr::maxChroma=0;
+                LiveNr::strength=100; LiveNr::colour=100; LiveNr::tone=100; LiveNr::detail=100;
+                LiveNr::meter=false; LiveNr::exposure=0; LiveNr::split=0;
+                LiveNr::preview=0; LiveNr::divider=50; LiveNr::measure=false;
+            }
         }
         ImGui::PopID();
         if (!ImGui::TreeNode("Advanced experiments (restart required)")) return;

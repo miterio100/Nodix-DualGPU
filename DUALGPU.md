@@ -841,7 +841,20 @@ the profile to [NodixDual]. UseMenu=false preserves launcher pass controls.
   ratio, hue and colour controls for SDR. Look=2 uses GITC change fields
   and an edge-aware neighbourhood. Both compose before interpolation.
   Exposure, the native NR split view and fine adjustments are session-only.
-  Neither composition implements HDR output or requires ReShade.
+  For native HDR10 input, both reconstruct edits on the PQ-decoded scene
+  in linear BT.709 with FP16 storage before encoding BT.2020 PQ for FG.
+  The neural model still uses an SDR proxy. The live panel reports the
+  active path. If dimensions differ or FP16 allocation fails, it retains
+  proxy composition. No ReShade is required.
+- In Dual GPU select GITC or RenoDX to access the comparison controls.
+  Raw NR on left takes one optional copy before local SR and grading.
+  Measure input vs output samples 4096 matched texels per accepted pass
+  every 30 frames. The readback waits for a completed fence without blocking.
+  Mean absolute RGB and maximum absolute channel differences are percentages
+  of the model code range, not HDR luminance or a quality score. See [NR-delta].
+  Select Off and uncheck measurement after debugging. Both default off.
+- NR parameter overrides, GITC band controls and HDR protections are live,
+  session-only settings. Reset live controls restores the neutral adjustments.
 - GitcStateBatch=true batches transitions. TransferOverlap=true preserves
   overlap. The other four GITC experiments default to off. Explicit launcher
   overrides still win for experiment switches.

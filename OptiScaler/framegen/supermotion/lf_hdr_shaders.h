@@ -93,6 +93,11 @@ void CSMain(uint3 cell : SV_DispatchThreadID)
     uint w, h;
     target.GetDimensions(w, h);
     if (cell.x >= w || cell.y >= h) return;
+    if ((displayMode & 32) != 0) {
+        float3 scene=netAfter.Load(int3(cell.xy,0)).rgb;
+        target[cell.xy]=float4((displayMode & 2) ? ToPq(scene) : scene,1);
+        return;
+    }
     float3 screen = screenPic.Load(int3(cell.xy, 0)).rgb;
     float3 before = SrgbToLinear(netBefore.Load(int3(cell.xy, 0)).rgb);
     float3 edited = netAfter.Load(int3(cell.xy, 0)).rgb;
@@ -121,7 +126,11 @@ void CSMain(uint3 cell : SV_DispatchThreadID)
         }
         screen = DecodeGamePQ(screen);
     }
-    float3 outRgb = keep ? screen : screen + (white + Brightest(screen)) * clamp(after - before, -.25, .25);
+    float3 delta=after-before;
+    float peak=max(Brightest(screen),0.0);
+    float limit=lerp(.45,.12,smoothstep(.8,5.0,peak/max(white,.001)));
+    delta*=rsqrt(1.0+dot(delta,delta)/(limit*limit));
+    float3 outRgb = keep ? screen : screen + (white + peak)*delta;
     if (!untouched && divider != 0xffffffff && cell.x >= divider && cell.x < divider + 2)
         outRgb = white * SrgbToLinear(float3(118.0 / 255.0, 185.0 / 255.0, 0));
     // Not kept as HDR: the SDR picture in linear light. With the linear

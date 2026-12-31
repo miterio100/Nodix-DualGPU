@@ -41,10 +41,21 @@ jobs:
           $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           if (!$fxc) { throw "Windows SDK fxc missing" }
           $looks = 'OptiScaler/framegen/supermotion/NrLooks'
-          foreach ($name in 'meter','compose') {
-            $source = if ($name -eq 'meter') { 'meter_cs.hlsl' } else { 'compose.hlsl' }
-            $symbol = if ($name -eq 'meter') { 'kLookMeter' } else { 'kLookCompose' }
+          foreach ($name in 'meter','compose','probe') {
+            $source = if ($name -eq 'meter') { 'meter_cs.hlsl' } else { "$name.hlsl" }
+            $symbol = if ($name -eq 'meter') { 'kLookMeter' } elseif ($name -eq 'probe') { 'kLookProbe' } else { 'kLookCompose' }
             & $fxc.FullName /T cs_5_0 /E main /O3 /I $looks /Fh "$looks/$name.generated.h" /Vn $symbol "$looks/$source"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $hdr = Get-Content OptiScaler/framegen/supermotion/lf_hdr_shaders.h -Raw
+          $prefix = ([regex]::Matches(($hdr -split 'static const char kHdrInHlsl')[0], '(?m)^\s*"([^"]*)\\n"') | ForEach-Object { $_.Groups[1].Value }) -join [Environment]::NewLine
+          if (!$prefix.Contains("DecodeGamePQ")) { throw "Missing HDR decoder" }
+          foreach ($entry in 'kHdrInHlsl','kHdrOutHlsl') {
+            $body = [regex]::Match($hdr, '(?s)' + $entry + '\[\] = NODIX_GAME_PQ R"hlsl\((.*?)\)hlsl"')
+            if (!$body.Success) { throw "Missing $entry" }
+            $hdrPath = Join-Path $env:RUNNER_TEMP "$entry.hlsl"
+            ($prefix + [Environment]::NewLine + $body.Groups[1].Value) | Set-Content $hdrPath -Encoding ascii
+            & $fxc.FullName /T cs_5_0 /E CSMain /Fo "$hdrPath.cso" $hdrPath
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
           $header = Get-Content OptiScaler/framegen/supermotion/Wire4090.h -Raw

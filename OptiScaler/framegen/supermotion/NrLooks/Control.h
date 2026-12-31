@@ -29,7 +29,14 @@ inline Word consume() {
 inline std::atomic<unsigned> outputSize{0}, requested{0};
 inline std::atomic<unsigned> effective[6]{}, accepted{0}, activeLook{0}, activeLocal{0};
 inline std::atomic<int> strength{100}, colour{100}, detail{100}, tone{100}, split{0}, exposure{0};
-inline std::atomic<bool> meter{false};
+inline std::atomic<bool> meter{false}, measure{false}, hdrActive{false};
+inline std::atomic<int> halo{45}, brighten{100}, darken{100}, hue{100}, saturation{100};
+inline std::atomic<int> lowBand{100}, midBand{100}, highBand{100}, maxUp{0}, maxDown{0}, maxChroma{0};
+inline std::atomic<int> highlights{75}, shadows{50}, preview{0}, divider{50};
+inline std::atomic<int> intensity{100}, localTone{100}, structure{100}, skin{0}, refinement{0};
+inline std::atomic<bool> overrideNr{false};
+inline std::atomic<unsigned> previewActive{0}, samplesReady{0};
+inline std::atomic<float> meanDelta[6]{}, peakDelta[6]{};
 inline unsigned pack(unsigned w,unsigned h) { return (h<<16)|w; }
 inline void observe(unsigned w,unsigned h,unsigned ow,unsigned oh) {
     input.store(w>=64 && h>=64 && w<=ow && h<=oh && ow<=65535 && oh<=65535
@@ -59,6 +66,9 @@ template<class C> inline Word snapshot(C* c) {
     return b;
 }
 inline void resetStatus() {
+    samplesReady=0;
+    previewActive=0;
+    hdrActive=false;
     accepted=0;
     requested=0;
     outputSize=0;

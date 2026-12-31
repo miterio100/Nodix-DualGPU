@@ -4756,6 +4756,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         Trace("[hdr] native HDR10 PQ/BT.2020 input=%d", int(pqSource));
     }
     lfHdr.apply_nr = false;
+    lfHdr.linearLook=nullptr;
     lfHdr.edited=lfHdr.reduced=lfHdr.guide=lfHdr.resolved=nullptr;
     if (!SwizzleIntoPicture(g_inproc_pipe, deferLuma))
         return lateGate ? gate() : S_OK;

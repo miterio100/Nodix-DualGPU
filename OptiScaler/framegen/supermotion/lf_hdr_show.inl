@@ -28,7 +28,7 @@ static unsigned hdr_next = 0;
 struct HdrViews {
     ID3D12Resource *src, *proxy, *edited, *dst;
 };
-static HdrViews hdr_views[GpuCore::kRing]{};
+static HdrViews hdr_views[GpuCore::kRing+1]{};
 static int hdr_last_slot = -1;
 struct HdrStats {
     unsigned frames, waits, batches, direct, rewrites;
@@ -118,7 +118,8 @@ static bool HdrPipelineReady(UINT w, UINT height, DXGI_FORMAT format)
     if (FAILED(lfCore.device->CreateComputePipelineState(&ps, IID_PPV_ARGS(&hdr_pso)))) return false;
     D3D12_DESCRIPTOR_HEAP_DESC heap = {};
     heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heap.NumDescriptors = HdrPagedViews() ? 7 * GpuCore::kRing : 7;
+    // Reserve page zero for shared SDR/proxy bindings. FP16 pages retire with the allocator.
+    heap.NumDescriptors = 7 * (GpuCore::kRing+1);
     heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(lfCore.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&hdr_heap)))) return false;
     const auto& f = HdrFlags();
@@ -156,7 +157,9 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
     if (!CmdOpen()) return false;
     // CmdOpen retires the allocator's fence before its descriptor page is reused.
     const int slot = lfCore.ring_slot;
-    const UINT page = HdrPagedViews() ? UINT(slot) : 0;
+    const bool linearLook=!bypass && lfHdr.linearLook;
+    const bool paged=HdrPagedViews() || linearLook;
+    const UINT page = paged ? UINT(slot)+1 : 0;
     auto& view = hdr_views[page];
     const UINT step_bytes = lfCore.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpu_at = hdr_heap->GetCPUDescriptorHandleForHeapStart();
@@ -164,16 +167,16 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
     auto gpu_at = hdr_heap->GetGPUDescriptorHandleForHeapStart();
     gpu_at.ptr += UINT64(page) * 7 * step_bytes;
 
-    auto* borrowed=bypass ? nullptr : lfHdr.edited;
+    auto* borrowed=bypass ? nullptr : (linearLook ? lfHdr.linearLook : lfHdr.edited);
     const bool fused=borrowed && lfHdr.reduced;
     ID3D12Resource *inputs[] = {lfCap.bridge12, lfCap.rgba, borrowed ? borrowed : pipe.picture.gpu_tex,
         fused ? lfHdr.reduced : nullptr, fused ? lfHdr.guide : nullptr};
     // Immutable views may be shared until the binding changes. Never cache a
     // direct UAV because FG can recreate its history at the same address.
-    const bool synchronousTable = !HdrPagedViews() && !batch && !f.async;
+    const bool synchronousTable = !paged && !batch && !f.async;
     if (borrowed || synchronousTable || direct || view.dst != dst || view.src != inputs[0] ||
         view.proxy != inputs[1] || view.edited != inputs[2]) {
-        if (!HdrPagedViews() && hdr_last_slot >= 0) {
+        if (!paged && hdr_last_slot >= 0) {
             const auto mark = lfCore.allocator_mark[hdr_last_slot];
             if (mark && lfCore.timeline->GetCompletedValue() < mark) {
                 const double start = PhaseClock();
@@ -208,7 +211,7 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
     constexpr auto write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (borrowed) { auto b=Barrier(borrowed,write,read); lfCore.cmd->ResourceBarrier(1,&b); }
-    hdr_last_slot = slot;
+    if (!paged) hdr_last_slot = slot;
     D3D12_RESOURCE_BARRIER barriers_in[] = {
         Barrier(dst, rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
@@ -221,7 +224,7 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
     lfCore.cmd->SetComputeRootDescriptorTable(0, gpu_at);
     struct { float white; UINT bypass, split, hdr; } constants = {
         lfHdr.paper_white, bypass ? 1u : 0u, UINT_MAX,
-        (lfHdr.keep ? 1u : 0u) | (pq ? 2u : 0u) | (lfHdr.native_pq ? 8u : 0u) | (fused ? 16u : 0u)};
+        (lfHdr.keep ? 1u : 0u) | (pq ? 2u : 0u) | (lfHdr.native_pq ? 8u : 0u) | (fused ? 16u : 0u) | (linearLook ? 32u : 0u)};
     lfCore.cmd->SetComputeRoot32BitConstants(1, 4, &constants, 0);
     lfCore.cmd->Dispatch((w+7)/8, (height+7)/8, 1);
     if (borrowed) { auto b=Barrier(borrowed,read,write); lfCore.cmd->ResourceBarrier(1,&b); }
