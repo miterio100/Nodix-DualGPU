@@ -3,7 +3,6 @@
 // --verbose), readable names for NGX answers, and what is known when the
 // device is lost.
 
-static FILE *g_trace_file = nullptr;
 static bool g_trace_echo = false;
 static std::mutex g_trace_lock;
 
@@ -22,6 +21,7 @@ static double TraceLineTime(const char *line)
 // name: the log's own name (round 47: "video" for Super Video - a video made never takes the game's log away).
 static void TraceOpen(const wchar_t *name = L"engine")
 {
+    NodixPlay::stop();
     wchar_t folder[MAX_PATH] = {};
     EngineDataPath(folder);
     const std::wstring log = std::wstring(folder) + L"\\" + name + L".log", before = std::wstring(folder) + L"\\" + name + L".prev.log";
@@ -68,7 +68,7 @@ static void TraceOpen(const wchar_t *name = L"engine")
         }
     }
     MoveFileExW(log.c_str(), before.c_str(), MOVEFILE_REPLACE_EXISTING);
-    g_trace_file = _wfsopen(log.c_str(), L"w", _SH_DENYWR);
+    NodixPlay::start(_wfsopen(log.c_str(), L"w", _SH_DENYWR),log.c_str());
 }
 
 // A few lines are news for the app as well as for the log (sm_control.inl).
@@ -82,20 +82,12 @@ static void Trace(const char *pixel_format, ...)
     va_start(args, pixel_format);
     _vsnprintf_s(text, sizeof(text), _TRUNCATE, pixel_format, args);
     va_end(args);
-    SYSTEMTIME now;
-    GetLocalTime(&now);
-    {
+    const bool urgent=strstr(text,"failed") || strstr(text,"FAIL") || strstr(text,"lost") ||
+                      strstr(text,"timeout") || strstr(text,"[stall]") || strstr(text,"refused");
+    NodixPlay::line(text,strlen(text),false,urgent);
+    if (g_trace_echo) {
         std::lock_guard<std::mutex> hold(g_trace_lock);
-        if (g_trace_file)
-        {
-            fprintf(g_trace_file, "%02u:%02u:%02u.%03u  %s\n", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, text);
-            fflush(g_trace_file);
-        }
-        if (g_trace_echo)
-        {
-            fprintf(stderr, "%02u:%02u:%02u.%03u  %s\n", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, text);
-            fflush(stderr);
-        }
+        fprintf(stderr,"%s\n",text);
     }
     if (g_frames_file) FramesLine("%10.4f   # %s", FramesNow(), text);
     TraceNews(text);

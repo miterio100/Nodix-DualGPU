@@ -1173,6 +1173,7 @@ static void FgPresenter()
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event) { Trace("[dlssg] unavailable: presenter event allocation failed"); g_fg.failed = true; return; }
     UINT64 value = 0, shown = 0, generated = 0;
+    NodixPlayStats playStats;
     // LF_FG_TRACE=<file>: one line per Present - when, which pair, the moment
     // of the game the picture stands for - for tests/screen_fg_pacing.py.
     FILE *trace = nullptr;
@@ -1821,6 +1822,7 @@ static void FgPresenter()
         if (displayOpts.recovery || pipelineOpts.fast) lastOutput = LatencyNow();
         ++shown;
         if (synthetic) ++generated;
+        playStats.present(LatencyNow(),synthetic,source_time,trace_sequence);
         if (g_frames_file)
         {
             static double last = 0.0, usual = 0.0;
@@ -2485,6 +2487,7 @@ static void FgPresenter()
     release(true);
     CloseHandle(event);
     if (timer) CloseHandle(timer);
+    playStats.report(LatencyNow());
     if (trace) fclose(trace);
     if (g_fg.failed) Trace("[dlssg] unavailable: presenter failed; ordinary output retained");
 }

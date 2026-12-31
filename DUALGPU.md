@@ -702,6 +702,23 @@ Zero activations can mean a path was already fast enough or ineligible. Compare
 real intervals, presentation latency, peak memory and output quality as well as
 the stage counters. A larger history may increase memory and in-flight work.
 
+## Play profile
+
+Place both CMDs beside darner.exe. Jugar-NODIX.cmd runs model A, receiver COPY,
+Transfer Overlap and States. The INI selects 3 passes and LocalSr=2. The
+ordinary launcher disables frame CSV, phase probes and extra GPU timing.
+Diagnostico-NODIX.cmd enables extra GPU, NGX and queue diagnostics for one run.
+
+Read %LOCALAPPDATA%\MFG SUPER MOTION\Engine\engine.log. [Play] summarizes
+successful presents every 5 seconds, including real and generated counts,
+source-to-Present timing (not input-to-screen), integer millisecond P95
+buckets capped at 256, real frame gaps over 40 ms and sequence jumps.
+[Opti] includes events since the engine opened. Earlier loader messages
+remain in native\OptiScaler.log. Session output rolls at about 16 MiB,
+keeping one previous segment. A bounded queue skips messages when busy
+and reports droppedLines. A crash can lose the last buffered messages.
+No log can diagnose every failure. Extra probes have a measurable cost.
+
 ## Experimental pre-SR colour on the receiver
 
 In the 5080 after NR selector choose Pre-SR input + local SR (experimental)

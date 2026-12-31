@@ -2,6 +2,7 @@
 #include "SuperMotionSwapChain.h"
 #include "DualFrameRelay.h"
 #include "NrLooks/Control.h"
+#include "PlayLog.h"
 #include <vit/NodixVit.h>
 void InstallPlaneSubmissionHook(ID3D12Device* device);
 #include "SuperMotionFG_Dx12.h"
@@ -157,6 +158,7 @@ static NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, con
 
 #include "lf_types.h"
 #include "lf_declare.h"
+#include "PlayStats.h"
 #include "lf_state.h"
 #include "dual_frame_metrics.inl"
 #include "lf_shader_cache.inl"
@@ -3979,6 +3981,10 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
     if (lfCore.device != _engineDevice)
     {
         TraceOpen();
+        const auto srcId=_device->GetAdapterLuid(), dstId=_engineDevice->GetAdapterLuid();
+        Trace("[Play] build=%s pid=%lu render=%08X:%08X receiver=%08X:%08X resolution=%ux%u diagnostics=%d",
+              __DATE__ " " __TIME__,GetCurrentProcessId(),unsigned(srcId.HighPart),srcId.LowPart,
+              unsigned(dstId.HighPart),dstId.LowPart,width,height,int(DualFrameRelay::enabled("NODIX_PLAY_DETAIL")));
         dlssgpreset::Apply(smOpt.dlssg_preset.load());
 
         lfCore.device = _engineDevice;
@@ -4251,6 +4257,8 @@ void SuperMotionSwapChain::ShutdownSuperMotionEngine()
     g_inproc_h = 0;
     g_inproc_format = DXGI_FORMAT_UNKNOWN;
     _engineReady = false;
+    Trace("[Play] engine shutdown complete");
+    NodixPlay::stop();
 }
 
 void SuperMotionSetBridgeDepth(ID3D12Resource* depth, UINT width, UINT height, bool inverted)

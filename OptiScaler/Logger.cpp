@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Logger.h"
+#include "framegen/supermotion/PlayLog.h"
 #include "Config.h"
 #include <iostream>
 
@@ -130,6 +131,8 @@ void PrepareLogger()
             auto callback_sink = std::make_shared<spdlog::sinks::callback_sink_mt>(
                 [](const spdlog::details::log_msg& msg)
                 {
+                    if (NodixPlay::active.load() && msg.level>=spdlog::level::info)
+                        NodixPlay::line(msg.payload.data(),msg.payload.size(),true,msg.level>=spdlog::level::err);
                     if (Config::Instance()->LogToNGX.value_or_default() &&
                         State::Instance().NVNGX_Logger.LoggingCallback != nullptr &&
                         State::Instance().NVNGX_Logger.MinimumLoggingLevel != NVSDK_NGX_LOGGING_LEVEL_OFF &&
@@ -161,7 +164,8 @@ void PrepareLogger()
             }
 
             shared_logger->set_level((spdlog::level::level_enum) Config::Instance()->LogLevel.value_or_default());
-            shared_logger->flush_on(spdlog::level::trace);
+            shared_logger->flush_on(Config::Instance()->DualGpu5080.value_or_default() ?
+                spdlog::level::err : spdlog::level::trace);
 
             spdlog::set_default_logger(shared_logger);
         }

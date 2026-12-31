@@ -93,6 +93,8 @@ jobs:
           vit-check.exe || exit /b 1
           cl /std:c++20 /utf-8 /EHsc tests\queue_present_pace.cpp /Fe:pace-check.exe || exit /b 1
           pace-check.exe || exit /b 1
+          cl /std:c++20 /utf-8 /EHsc tests\play_log.cpp /Fe:play-check.exe || exit /b 1
+          play-check.exe || exit /b 1
       - name: Compile Release x64
         shell: cmd
         run: msbuild OptiScaler.sln /m:2 /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:PostBuildEventUseInBuild=false /v:minimal
@@ -106,7 +108,7 @@ jobs:
           New-Item -ItemType Directory package | Out-Null
           Copy-Item $dll.FullName package/OptiScaler.dll
           Copy-Item OptiScaler/framegen/supermotion/NrLooks/LICENSE package/GITC-Uplift-LICENSE.txt
-          Copy-Item OptiScaler.ini,LICENSE,THIRD_PARTY.md,DUALGPU.md,Test-DualGPU.ps1 package/
+          Copy-Item Jugar-NODIX.cmd,Diagnostico-NODIX.cmd,OptiScaler.ini,LICENSE,THIRD_PARTY.md,DUALGPU.md,Test-DualGPU.ps1 package/
           Get-FileHash package/OptiScaler.dll
       - uses: actions/upload-artifact@v4
         with:
