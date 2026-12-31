@@ -3497,6 +3497,10 @@ static void SyncDlss5ForEngine(Config* cfg)
     const auto dual = LiveNr::current();
     if (dual.menu()) {
         smOpt.dlss5_passes.store(int(dual.count()));
+        if (dual.localSr()) {
+            smOpt.dlss5_scale.store(67);
+            return;
+        }
         const bool perPass = dual.count() >= 2 && smOpt.dlss5_model.load()==0 &&
                              !dlss5::EditCache::enabled();
         smOpt.dlss5_scale.store(perPass ? 100 : int(dual.pct(0)));
@@ -4389,6 +4393,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
             }
             if (previous) {
                 dlss5::ClearScaleProfiles();
+                dlss5::ClearLocalSr();
                 if (!chosen.look()) dlss5::ClearNrLook();
                 dlss5::g.finish_hist_valid=false;
                 dlss5::editCache.valid=false;

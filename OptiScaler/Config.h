@@ -471,7 +471,7 @@ class Config
     CustomOptional<int> DualPass2 { 70 };
     CustomOptional<int> DualPass3 { 70 };
     CustomOptional<int> DualPass4 { 70 }, DualPass5 { 70 }, DualPass6 { 70 };
-    CustomOptional<int> DualLook { 0 }, DualResolution { 0 };
+    CustomOptional<int> DualLook { 0 }, DualResolution { 0 }, DualLocalSr { 0 };
 
     // Manual white-point divisor for the HDR-to-model encode.
     CustomOptional<float> DlssNrWhitePointScale { 1.0f };

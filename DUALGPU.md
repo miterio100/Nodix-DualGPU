@@ -702,6 +702,28 @@ Zero activations can mean a path was already fast enough or ineligible. Compare
 real intervals, presentation latency, peak memory and output quality as well as
 the stage counters. A larger history may increase memory and in-flight work.
 
+## Experimental receiver DLSS SR
+
+In Super Motion > NODIX Dual GPU - NR & presentation, enable DLSS 5,
+choose **3 passes at 67% + local SR**, select the receiver mode and press
+**Apply now**. Save Settings persists the choice. The existing 100/70/70
+and All 100% buttons turn off receiver SR. Manual sizes are retained while
+the receiver override is active.
+
+With UseMenu=true, LocalSr=0 uses the original resolve. LocalSr=1 runs a
+separate SuperSampling handle on the receiver after all NR passes.
+LocalSr=2 adds a depth-guarded residual from the original full-size image,
+bounded to 0.06 per SDR channel. Both override per-pass sizing and the FG
+height cap with 67% on both axes, rounded to even dimensions. The game
+still runs SR/RR on the producer. The receiver reconstructs before FG.
+The original depth and motion resources remain available for FG.
+
+Look for [LocalSR] create and evaluated lines with the receiver LUID and
+dimensions. Missing guides or an NGX refusal use the normal reduced NR
+resolve. Apply again to retry after a refusal. A second temporal upscale
+of reconstructed pixels can soften motion or cause ghosting. This mode
+uses the serialized small NR path, so measure latency as well as FPS.
+
 ## Gameplay NR controls
 
 Open Super Motion > NODIX Dual GPU - NR & presentation. Enable Set passes

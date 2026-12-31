@@ -45,7 +45,7 @@ static constexpr float kHaloShare = 0.5f;
 static const char kResizeFineHlsl[] = R"hlsl(
 Texture2D<float4> picIn : register(t0);
 RWTexture2D<float4> picOut : register(u0);
-cbuffer Extent : register(b0) { uint outW; uint outH; uint inW; uint inH; };
+cbuffer Extent : register(b0) { uint outW; uint outH; uint inW; uint inH; uint guide; };
 
 float4 PicAt(int2 at, int2 last) { return picIn[clamp(at, int2(0, 0), last)]; }
 
@@ -78,6 +78,14 @@ float4 Bilinear(uint2 cell, int2 last)
 void CSMain(uint3 cell : SV_DispatchThreadID)
 {
     if (cell.x >= outW || cell.y >= outH) return;
+    if (guide != 0) {
+        float2 ratio=float2(inW,inH)/float2(outW,outH);
+        int2 q=min(int2((float2(cell.xy)+0.5)*ratio),int2(inW-1,inH-1));
+        float4 v=picIn[q];
+        if (guide==2) v.xy/=ratio;
+        picOut[cell.xy]=v;
+        return;
+    }
     int2 last = int2(inW - 1, inH - 1);
     if (inW > outW || inH > outH) picOut[cell.xy] = AreaAverage(cell.xy, last);
     else picOut[cell.xy] = Bilinear(cell.xy, last);
@@ -900,9 +908,11 @@ static void ReleaseNrHandle(NVSDK_NGX_Handle *&h)
     h = nullptr;
 }
 
+static void ClearLocalSr();
 static void ClearNrLook();
 static void ReleaseFeatures()
 {
+    ClearLocalSr();
     ClearNrLook();
     NodixVit::Clear();
     for (auto &e : g.extras) ReleaseNrHandle(e);
@@ -1032,7 +1042,7 @@ static bool EnsureShaders()
     ID3DBlob *c_settle  = build_shader(kSettleHlsl, sizeof(kSettleHlsl) - 1, "dlss5_settle.hlsl", "SettleMain");
 
     bool ok = c_resize && c_detail && c_hblur && c_hfix && c_finish && c_denoise && c_sluma && c_settle;
-    if (ok) ok = make_rs_pso(4, 1, 1, true, c_resize, &g.resize_rs, &g.resize_pso) && make_heap(GpuCore::kRing * kMaxPasses * 2, &g.resize_heap);
+    if (ok) ok = make_rs_pso(5, 1, 1, true, c_resize, &g.resize_rs, &g.resize_pso) && make_heap(GpuCore::kRing * kMaxPasses * 2, &g.resize_heap);
     if (ok) ok = make_rs_pso(6, 4, 1, true, c_detail, &g.detail_rs, &g.detail_pso) && make_heap(GpuCore::kRing * 5, &g.detail_heap);
     if (ok)
     {
@@ -1358,6 +1368,7 @@ static bool EnsurePipelineAndFeatures(UINT pic_w, UINT pic_h, UINT nw, UINT nh, 
     {
         if (!AcquireNrFrame(false)) return false;
         CmdDrain();
+        ClearLocalSr();
         editCache.clear();
         spareNr.release();
     }
@@ -1664,7 +1675,7 @@ static ID3D12Resource *PrepareDlss5Motion(ID3D12Resource *nr_color, bool reset, 
 // two resizes recorded in one list must not write over each other's descriptors before the card reads them.
 static void DispatchResize(ID3D12Resource *from, UINT src_w, UINT src_h, ID3D12Resource *into, UINT dst_w, UINT dst_h,
                            DXGI_FORMAT src_format = DXGI_FORMAT_R8G8B8A8_UNORM,
-                           DXGI_FORMAT dst_format = DXGI_FORMAT_R8G8B8A8_UNORM, UINT pair = 0)
+                           DXGI_FORMAT dst_format = DXGI_FORMAT_R8G8B8A8_UNORM, UINT pair = 0, UINT guide = 0)
 {
     const UINT slot = static_cast<UINT>(lfCore.ring_slot) * kMaxPasses + pair;
     const UINT stride = lfCore.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1684,13 +1695,15 @@ static void DispatchResize(ID3D12Resource *from, UINT src_w, UINT src_h, ID3D12R
     lfCore.cmd->SetDescriptorHeaps(1, heaps);
     lfCore.cmd->SetComputeRootSignature(g.resize_rs);
     lfCore.cmd->SetPipelineState(g.resize_pso);
-    const UINT sizes[4] = { dst_w, dst_h, src_w, src_h };
-    lfCore.cmd->SetComputeRoot32BitConstants(0, 4, sizes, 0);
+    const UINT sizes[5] = { dst_w, dst_h, src_w, src_h, guide };
+    lfCore.cmd->SetComputeRoot32BitConstants(0, 5, sizes, 0);
     auto gpu = g.resize_heap->GetGPUDescriptorHandleForHeapStart();
     gpu.ptr += static_cast<UINT64>(slot) * 2 * stride;
     lfCore.cmd->SetComputeRootDescriptorTable(1, gpu);
     lfCore.cmd->Dispatch((dst_w + 7) / 8, (dst_h + 7) / 8, 1);
 }
+
+#include "lf_local_sr.inl"
 
 static void DispatchHaloPass(UINT pass_idx, ID3D12PipelineState *pso,
                              ID3D12Resource *t0, ID3D12Resource *t1, ID3D12Resource *t2, ID3D12Resource *mv, ID3D12Resource *u0,
@@ -1921,7 +1934,7 @@ static void WorkingSize(UINT pic_w, UINT pic_h, UINT &nw, UINT &nh)
     nh = std::clamp(static_cast<UINT>(std::lround(even_h * (scale_pct / 100.0) / 2.0)) * 2u, 64u, even_h);
 
     const auto live=LiveNr::current();
-    if (live.menu() && live.count()==1 && live.resolution()==2) {
+    if (live.menu() && !live.localSr() && live.count()==1 && live.resolution()==2) {
         const auto sr=dlss5::SrSize(pic_w,pic_h);
         if (sr.w && sr.h) { nw=sr.w; nh=sr.h; }
     }
@@ -1935,7 +1948,7 @@ static void WorkingSize(UINT pic_w, UINT pic_h, UINT &nw, UINT &nh)
         char v[16] = {};
         return GetEnvironmentVariableA("SM_DLSS5_FG_MAX_H", v, sizeof(v)) > 0 ? atoi(v) : -1;
     }();
-    if (env_max_h <= 0 || !FgRequested())
+    if (live.localSr() || env_max_h <= 0 || !FgRequested())
     {
         if (g.logged_co_nw != nw || g.logged_co_nh != nh)
         {
@@ -2244,12 +2257,13 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     const auto live=LiveNr::current();
     const bool ping=live.menu() || launcherPing;
     static const bool profileNr = DualFrameRelay::enabled("NODIX_NR_PASS_TIMING") || DualFrameRelay::enabled("NODIX_NR_CADENCE");
-    const bool multiReady = nr && !sr && !small_nr && passes >= 2 &&
+    const unsigned localMode=nr && !sr && small_nr && !from_source_copy && !native_here ? live.localSr() : 0;
+    const bool multiReady = nr && !sr && (!small_nr || localMode) && passes >= 2 &&
         passes <= (live.menu() ? dlss5::kMaxPasses : 4u) &&
         dlss5::g.scratch && dlss5::g.extras[passes-2];
     // dualNrMotion is supplied only by the in-process DualFrameRelay.
     // lfRelay.on describes a different hop (presentation to another monitor GPU).
-    auto* scaled = multiReady && ping && nativeMotion && !preset &&
+    auto* scaled = !small_nr && multiReady && ping && nativeMotion && !preset &&
         (passes==3 || live.menu()) &&
         g_dlss5_depth.tex && !g_dlss5_depth_refused && !dlss5::EditCache::enabled()
         ? dlss5::SelectScaleProfile(nw,nh,passes) : nullptr;
@@ -2263,6 +2277,29 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         !dlss5::g.need_warmup && dlss5::spareNr.ensure();
     if (reset && QpPipeline().history) Trace("[QP] NR reset rotate=%d", int(rotateNr));
     if (!dlss5::AcquireNrFrame(rotateNr)) return false;
+    bool localReady=false;
+    if (localMode) {
+        auto* z=g_dlss5_depth.tex;
+        const auto zd=z ? z->GetDesc() : D3D12_RESOURCE_DESC{};
+        const auto md=dualNrMotion ? dualNrMotion->GetDesc() : D3D12_RESOURCE_DESC{};
+        const bool guidesOk=!g_dlss5_depth_refused && g_dlss5_depth.w && g_dlss5_depth.h &&
+            g_dlss5_depth.w<=zd.Width && g_dlss5_depth.h<=zd.Height &&
+            !(zd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+            (zd.Format==DXGI_FORMAT_R32_FLOAT || zd.Format==DXGI_FORMAT_R16_FLOAT) &&
+            md.Width==pic_w && md.Height==pic_h && md.Format==DXGI_FORMAT_R16G16_FLOAT;
+        const bool resolveOk=localMode==1 || (dlss5::scaleHeap && dlss5::scaleRoot && dlss5::scalePso);
+        if (guidesOk && resolveOk) {
+            localReady=dlss5::receiverSr.prepare(g_dlss5_depth.inverted);
+            if (dlss5::g.last_fence) return false;
+        }
+        if (!localReady) {
+            LiveNr::activeLocal=0;
+            dlss5::receiverSr.history=false;
+            static unsigned missed=0;
+            if (missed++%120==0)
+                Trace("[LocalSR] fallback depth=%u motion=%u guides=%d resolve=%d",UINT(zd.Format),UINT(md.Format),int(guidesOk),int(resolveOk));
+        }
+    }
     const unsigned lookMode=nr && !sr && !from_source_copy ? live.look() : 0;
     const bool applyLook=lookMode && dlss5::nrLook.setup(pic_w,pic_h);
     if (lookMode && !applyLook && g_inproc_real_count%120==0)
@@ -2334,8 +2371,10 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
 
     ID3D12Resource *nr_color = small_nr ? dlss5::g.net_in : dlss5::g.source_copy;
     // A gap must not reuse the estimator's history from an older frame.
-    if (nativeMotion) dlss5::g.mv_have_prev = false;
-    ID3D12Resource *mv_tex = nativeMotion ? dualNrMotion :
+    if (localReady)
+        dlss5::receiverSr.guides(dualNrMotion,g_dlss5_depth.tex,g_dlss5_depth.w,g_dlss5_depth.h,g_dlss5_depth.state);
+    if (nativeMotion || localReady) dlss5::g.mv_have_prev = false;
+    ID3D12Resource *mv_tex = localReady ? dlss5::receiverSr.motion : nativeMotion ? dualNrMotion :
         dlss5::PrepareDlss5Motion(nr_color, reset, from_source_copy);
     ID3D12Resource *nr_result = small_nr ? dlss5::g.net_out : (need_detail ? dlss5::g.raw : dlss5::g.result);
     UINT timedPasses = 0;
@@ -2380,8 +2419,9 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     dlss5::g.params->Set("DLSSNR.UICorrection", 1u);
 
     // NODIX r137: the game's depth, at its own size (its own subrect, as the game's DLSS inputs are handed on).
-    ID3D12Resource *depth_tex = g_dlss5_depth_refused ? nullptr : g_dlss5_depth.tex;
-    const D3D12_RESOURCE_STATES depth_state = g_dlss5_depth.state;
+    ID3D12Resource *depth_tex = localReady ? dlss5::receiverSr.depth :
+        (g_dlss5_depth_refused ? nullptr : g_dlss5_depth.tex);
+    const D3D12_RESOURCE_STATES depth_state = localReady ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : g_dlss5_depth.state;
     const bool depth_barrier = depth_tex != nullptr && (depth_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
     if (depth_tex != nullptr)
     {
@@ -2394,8 +2434,8 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         dlss5::g.params->Set("DLSSNR.DepthInverted", g_dlss5_depth.inverted ? 1u : 0u);
         dlss5::g.params->Set("DLSSNR.DepthSubrectBaseX", 0u);
         dlss5::g.params->Set("DLSSNR.DepthSubrectBaseY", 0u);
-        dlss5::g.params->Set("DLSSNR.DepthSubrectWidth", g_dlss5_depth.w);
-        dlss5::g.params->Set("DLSSNR.DepthSubrectHeight", g_dlss5_depth.h);
+        dlss5::g.params->Set("DLSSNR.DepthSubrectWidth", localReady ? nw : g_dlss5_depth.w);
+        dlss5::g.params->Set("DLSSNR.DepthSubrectHeight", localReady ? nh : g_dlss5_depth.h);
         static bool told = false;
         if (!told)
         {
@@ -2462,8 +2502,8 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     // swap-chain Present count. Missing guides and failed passes break continuity.
     static unsigned lastVitFrame=0;
     static bool vitReady=false;
-    const bool vit = NodixVit::Mode() && nativeMotion && depth_tex && !sr &&
-                     !small_nr && !preset && passes==3 && pingPong && !useEdit;
+    const bool vit = NodixVit::Mode() && (nativeMotion || localReady) && depth_tex && !sr &&
+                     (!small_nr || localReady) && !preset && passes==3 && pingPong && !useEdit;
     const bool vitReset = resetHistory || (scaled && scaled->reset) || !vitReady || lastVitFrame+1!=g_inproc_real_count;
     vitReady=false;
     auto evaluatePass = [&](const NVSDK_NGX_Handle* handle, NVSDK_NGX_Result* result) {
@@ -2680,7 +2720,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     if (profileNr && (dlss5::ScaleOptions().perPass || dlss5::ScaleOptions().axes)) {
         static unsigned total=0, full=0, reduced=0, partial=0, banked=0;
         if (acceptedPasses != passes) ++partial;
-        else if (scaled) ++reduced;
+        else if (scaled || small_nr) ++reduced;
         else ++full;
         if (rotateNr) ++banked;
         if (++total==120) {
@@ -2757,6 +2797,10 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     // result - in place of laying DLSS 5's change over the plainly stretched picture. Its motion is the same field
     // DLSS 5 was given (one estimate for both). Should it fail, the picture is composed as before.
     bool sr_done = false;
+    if (localReady) {
+        sr_done=dlss5::receiverSr.run(localMode,nr_result,reset || LiveNr::accepted.load()!=passes);
+        LiveNr::activeLocal=sr_done ? localMode : 0u;
+    }
     if (sr)
     {
         ID3D12Resource *sr_in = nr ? nr_result : nr_color;

@@ -40,7 +40,12 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     float2 uv=(float2(p)+0.5)/sizePx;
     float4 base=anchorTex[p];
     float3 change=processed.SampleLevel(bilinear,uv,0).rgb-reduced.SampleLevel(bilinear,uv,0).rgb;
-    if (guardEdges != 0) {
+    if ((guardEdges & 2) != 0) {
+        // Add only a bounded high-frequency residual to receiver DLSS.
+        change=clamp(base.rgb-reduced.SampleLevel(bilinear,uv,0).rgb,-0.06,0.06);
+        base.rgb=processed[p].rgb;
+    }
+    if ((guardEdges & 1) != 0) {
         int2 hi=int2(depthPx)-1;
         int2 q=min(int2(uv*depthPx),hi);
         float z=zTex[q];
@@ -57,11 +62,11 @@ static ID3D12RootSignature* scaleRoot = nullptr;
 static void ClearScaleProfiles();
 
 static void ScaleResolve(UINT pass, ID3D12Resource* anchor, ID3D12Resource* input,
-    ID3D12Resource* output, ID3D12Resource* target, ID3D12Resource* depth, UINT zw, UINT zh)
+    ID3D12Resource* output, ID3D12Resource* target, ID3D12Resource* depth, UINT zw, UINT zh, bool residual=false)
 {
     const auto fmt=DXGI_FORMAT_R8G8B8A8_UNORM;
     const auto z=depth ? depth->GetDesc() : D3D12_RESOURCE_DESC{};
-    const bool guard=ScaleOptions().protectEdges && zw && zh && zw<=z.Width && zh<=z.Height &&
+    const bool guard=(residual || ScaleOptions().protectEdges) && zw && zh && zw<=z.Width && zh<=z.Height &&
         (z.Format==DXGI_FORMAT_R32_FLOAT || z.Format==DXGI_FORMAT_R16_FLOAT) &&
         !(z.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
     static int previousGuard=-1;
@@ -89,7 +94,7 @@ static void ScaleResolve(UINT pass, ID3D12Resource* anchor, ID3D12Resource* inpu
     lfCore.cmd->SetDescriptorHeaps(1,&scaleHeap);
     lfCore.cmd->SetComputeRootSignature(scaleRoot);
     lfCore.cmd->SetPipelineState(scalePso);
-    const UINT args[]={g.pic_w,g.pic_h,zw,zh,UINT(guard)};
+    const UINT args[]={g.pic_w,g.pic_h,zw,zh,UINT(guard)|(residual ? 2u : 0u)};
     lfCore.cmd->SetComputeRoot32BitConstants(0,5,args,0);
     auto gpu=scaleHeap->GetGPUDescriptorHandleForHeapStart();
     gpu.ptr+=offset;

@@ -5613,10 +5613,25 @@ static void DrawNodixDualSettings(Config* config)
         if (!config->DlssNrEnabled.value_or_default())
             ImGui::TextWrapped("Enable DLSS 5 to run NR. Frame generation stays under Super Motion control.");
         toggle("Set passes here (override launcher)",config->DualUseMenu);
+        int localSr=std::clamp(config->DualLocalSr.value_or_default(),0,2);
+        if (ImGui::Button("3 passes at 67% + local SR")) {
+            config->DualUseMenu=true;
+            config->DualPasses=3;
+            if (!localSr) config->DualLocalSr=localSr=1;
+        }
+        const char* srModes[]={"Off (normal NR resolve)","DLSS SR local","DLSS SR + Residual"};
+        if (ImGui::Combo("5080 after NR",&localSr,srModes,3)) {
+            config->DualLocalSr=localSr;
+            if (localSr) config->DualUseMenu=true;
+        }
+        const auto runningSr=LiveNr::activeLocal.load();
+        if (runningSr) ImGui::Text("Last receiver evaluation: %s",srModes[runningSr]);
+        else if (localSr) ImGui::TextWrapped("Local SR inactive or waiting for depth and motion. Apply now, then check [LocalSR] in the log.");
         ImGui::BeginDisabled(!config->DualUseMenu.value_or_default());
         int count=std::clamp(config->DualPasses.value_or_default(),1,6);
         int resolution=std::clamp(config->DualResolution.value_or_default(),0,2);
         if (ImGui::Button("100 / 70 / 70")) {
+            config->DualLocalSr=localSr=0;
             config->DualPasses=count=3;
             config->DualPass1=100;
             config->DualPass2=70;
@@ -5627,13 +5642,15 @@ static void DrawNodixDualSettings(Config* config)
         CustomOptional<int>* sizes[] = { &config->DualPass1,&config->DualPass2,&config->DualPass3,
                           &config->DualPass4,&config->DualPass5,&config->DualPass6 };
         if (ImGui::Button("All 100%")) {
+            config->DualLocalSr=localSr=0;
             for (auto* size:sizes) *size=100;
             config->DualResolution=resolution=0;
         }
         if (ImGui::SliderInt("Passes",&count,1,6,"%d",ImGuiSliderFlags_AlwaysClamp))
             config->DualPasses=count;
         const char* modes[]={"Manual per pass","SR input after pass 1","SR input on every pass"};
-        if (ImGui::Combo("Resolution",&resolution,modes,3)) config->DualResolution=resolution;
+        if (localSr) ImGui::TextWrapped("All NR passes run at 67%% on the 5080 before local SR.");
+        else if (ImGui::Combo("Resolution",&resolution,modes,3)) config->DualResolution=resolution;
         const auto input=LiveNr::input.load();
         if (input) ImGui::TextDisabled("4090 SR/RR  %u x %u  ->  %u x %u",
             unsigned(input&65535),unsigned((input>>16)&65535),unsigned((input>>32)&65535),unsigned(input>>48));
@@ -5643,7 +5660,8 @@ static void DrawNodixDualSettings(Config* config)
             const bool follow=resolution==2 || (resolution==1 && i>0);
             ImGui::Text("Pass %d",i+1);
             ImGui::SameLine();
-            if (follow) ImGui::TextDisabled("SR/RR input size");
+            if (localSr) ImGui::TextDisabled("67%%");
+            else if (follow) ImGui::TextDisabled("SR/RR input size");
             else {
                 int pct=std::clamp(sizes[i]->value_or_default(),25,100);
                 ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x*0.52f);
@@ -5657,7 +5675,7 @@ static void DrawNodixDualSettings(Config* config)
             }
             ImGui::PopID();
         }
-        ImGui::TextWrapped("Independent sizes need model A, motion, depth and Edit Cache off. SR input uses dimensions only. Apply again to sample a changed size.");
+        if (!localSr) ImGui::TextWrapped("Independent sizes need model A, motion, depth and Edit Cache off. SR input uses dimensions only. Apply again to sample a changed size.");
         ImGui::EndDisabled();
         ImGui::SeparatorText("Colour after NR  /  SDR");
         int look=std::clamp(config->DualLook.value_or_default(),0,2);
