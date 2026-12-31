@@ -11,7 +11,9 @@ void beginInspect() {
     constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (wanted && !previewTex)
         previewTex=MakeTex(w,h,g.source_copy->GetDesc().Format,false,read);
-    if (!LiveNr::measure.load()) { LiveNr::samplesReady=0; return; }
+    // On FP16 collect a sparse diagnostic even with the panel closed.
+    // Always drain an existing readback before reusing its destination.
+    const bool continuous=LiveNr::measure.load();
     if (pendingMark) {
         const auto done=lfCore.timeline->GetCompletedValue();
         if (done==UINT64_MAX || done<pendingMark) return;
@@ -31,7 +33,8 @@ void beginInspect() {
         }
         pendingMark=0;
     }
-    if (g_inproc_real_count%30) return;
+    if (!continuous && !g.modelCurve) { LiveNr::samplesReady=0; return; }
+    if (g_inproc_real_count%(continuous ? 30u : 300u)) return;
     if (!probe) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};
         ps.pRootSignature=root;

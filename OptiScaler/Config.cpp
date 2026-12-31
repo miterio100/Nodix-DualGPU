@@ -523,6 +523,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             PhotoHighlightRollOff.set_from_config(readInt("GITC", "HighlightRollOff"));
             PhotoBloom.set_from_config(readInt("GITC", "Bloom"));
             PhotoVignette.set_from_config(readInt("GITC", "Vignette"));
+            ReceiverLookData.set_from_config(readString("GITC","ReceiverLook"));
             PhotoGrain.set_from_config(readInt("GITC", "Grain"));
             PhotoSlot1.set_from_config(readString("GITC", "Slot1"));
             PhotoSlot2.set_from_config(readString("GITC", "Slot2"));
@@ -2076,6 +2077,7 @@ bool Config::SaveIni()
         ini.SetValue("GITC", "HighlightRollOff", GetIntValue(Instance()->PhotoHighlightRollOff.value_for_config()).c_str());
         ini.SetValue("GITC", "Bloom", GetIntValue(Instance()->PhotoBloom.value_for_config()).c_str());
         ini.SetValue("GITC", "Vignette", GetIntValue(Instance()->PhotoVignette.value_for_config()).c_str());
+        ini.SetValue("GITC","ReceiverLook",Instance()->ReceiverLookData.value_for_config().value_or("auto").c_str());
         ini.SetValue("GITC", "Grain", GetIntValue(Instance()->PhotoGrain.value_for_config()).c_str());
         ini.SetValue("GITC", "Slot1", Instance()->PhotoSlot1.value_for_config().value_or("auto").c_str());
         ini.SetValue("GITC", "Slot2", Instance()->PhotoSlot2.value_for_config().value_or("auto").c_str());

@@ -490,6 +490,7 @@ class Config
     CustomOptional<int> PhotoBloom { 10 };
     CustomOptional<int> PhotoVignette { 8 };
     CustomOptional<int> PhotoGrain { 2 };
+    CustomOptional<std::string> ReceiverLookData { "" };
 
     // Manual white-point divisor for the HDR-to-model encode.
     CustomOptional<float> DlssNrWhitePointScale { 1.0f };

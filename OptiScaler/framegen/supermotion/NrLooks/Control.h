@@ -1,6 +1,8 @@
 #pragma once
 #include <atomic>
 #include <mutex>
+#include <sstream>
+#include <string>
 #include <chrono>
 #include <algorithm>
 #include <cstdint>
@@ -10,23 +12,69 @@
 // manipulates live handles. Present consumes an edit at a frame boundary.
 namespace LiveNr {
 using Word = std::uint64_t;
+// Independent receiver look, shared by the menu, slots and the render snapshot.
+// Integer percentages keep the saved representation locale independent.
+struct PassLook {
+    int follow=0,style=0,intensity=100,structure=100,tone=100,mask=1,skin=100,matchSkin=0;
+};
+struct ReceiverLook {
+    int enabled=0,ui=1,shape=0,radius=2,keep=1,lighting=100;
+    PassLook pass[6]{};
+    int amount=100,colour=100,tone=100,detail=100,halo=45,brighten=100,darken=100,
+        hue=100,chroma=100,low=100,mid=100,high=100,up=0,down=0,limit=0,highlights=75,shadows=50;
+    template<class F> void fields(F visit) {
+        visit(enabled,1); visit(ui,1); visit(shape,1); visit(radius,8); visit(keep,1); visit(lighting,100);
+        for(auto& p:pass) {
+            visit(p.follow,1); visit(p.style,2); visit(p.intensity,100); visit(p.structure,100);
+            visit(p.tone,100); visit(p.mask,1); visit(p.skin,100); visit(p.matchSkin,1);
+        }
+        visit(amount,300); visit(colour,100); visit(tone,200); visit(detail,200); visit(halo,100);
+        for(int* x:{&brighten,&darken,&hue,&chroma,&low,&mid,&high}) visit(*x,200);
+        visit(up,400); visit(down,400); visit(limit,100); visit(highlights,100); visit(shadows,100);
+    }
+    std::string encode() const {
+        std::ostringstream out;
+        auto copy=*this;
+        out<<1;
+        copy.fields([&](int x,int){out<<' '<<x;});
+        return out.str();
+    }
+    bool read(std::istream& in) {
+        ReceiverLook value;
+        int v=0;
+        bool ok=bool(in>>v) && v==1;
+        value.fields([&](int& x,int hi){ok=ok && bool(in>>x) && x>=0 && x<=hi;});
+        if(!ok || value.radius<1 || value.pass[0].follow) return false;
+        *this=value;
+        return true;
+    }
+    static ReceiverLook decode(const std::string& text) {
+        ReceiverLook r;
+        if(!text.empty() && text!="auto"){std::istringstream in(text); r.read(in);}
+        return r;
+    }
+};
 struct PhotoSettings {
     bool enabled;
     int compare;
     float intensity[6];
     float skin,contrast,roll,bloom,vignette,grain;
+    ReceiverLook look{};
+    bool builtin=false;
 };
 inline std::mutex photoLock;
 inline PhotoSettings photoState{};
 inline std::atomic<int> model{-1};
+inline std::atomic<unsigned> fp8Evidence[6]{};
+inline std::atomic<int> effectiveTone{-1}, effectiveLaterTone{-1}, effectiveGain{100};
 inline std::atomic<bool> photoActive{false};
 inline PhotoSettings photoSnapshot() {
     std::lock_guard<std::mutex> lock(photoLock);
     return photoState;
 }
-template<class C> inline void publishPhoto(C* cfg,int compare=0) {
+template<class C> inline void publishPhoto(C* cfg,int compare=0,bool builtin=false) {
     auto pct=[](int v){ return std::clamp(v,0,100)*.01f; };
-        const auto next=PhotoSettings{cfg->GitcPhotorealistic.value_or_default(),compare,
+    auto next=PhotoSettings{cfg->GitcPhotorealistic.value_or_default(),compare,
             {pct(cfg->PhotoIntensity1.value_or_default()),
              pct(cfg->PhotoIntensity2.value_or_default()),
              pct(cfg->PhotoIntensity3.value_or_default()),
@@ -40,6 +88,8 @@ template<class C> inline void publishPhoto(C* cfg,int compare=0) {
             pct(cfg->PhotoVignette.value_or_default()),
             pct(cfg->PhotoGrain.value_or_default())};
 
+    next.look=ReceiverLook::decode(cfg->ReceiverLookData.value_or_default());
+    next.builtin=builtin;
     std::lock_guard<std::mutex> lock(photoLock);
     photoState=next;
 }
@@ -70,8 +120,8 @@ inline std::atomic<bool> meter{false}, measure{false}, hdrActive{false};
 inline std::atomic<int> halo{45}, brighten{100}, darken{100}, hue{100}, saturation{100};
 inline std::atomic<int> lowBand{100}, midBand{100}, highBand{100}, maxUp{0}, maxDown{0}, maxChroma{0};
 inline std::atomic<int> highlights{75}, shadows{50}, preview{0}, divider{50};
-inline std::atomic<int> intensity{100}, localTone{100}, structure{100}, skin{0}, refinement{0};
-inline std::atomic<bool> overrideNr{false};
+inline std::atomic<int> sentSkin[6]{}, sentMask[6]{}, sentUi{1};
+inline std::atomic<unsigned> appliedStyle[6]{},appliedIntensity[6]{},appliedTone[6]{},appliedStructure[6]{};
 inline std::atomic<unsigned> previewActive{0}, samplesReady{0};
 inline std::atomic<float> meanDelta[6]{}, peakDelta[6]{};
 inline unsigned pack(unsigned w,unsigned h) { return (h<<16)|w; }
@@ -106,6 +156,8 @@ template<class C> inline Word snapshot(C* c) {
 }
 inline void resetStatus() {
     model=-1; photoActive=false;
+    effectiveTone=-1; effectiveLaterTone=-1; effectiveGain=100;
+    for(auto& flags:fp8Evidence) flags=0;
     activeCurve=0;
     samplesReady=0;
     previewActive=0;

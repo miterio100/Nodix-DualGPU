@@ -10,6 +10,7 @@
 #include <atomic>
 #include "VitCopyApi.h"
 #include <map>
+#include <cstring>
 #include <stdexcept>
 #include <nvapi.h>
 #include "NodixVit.h"
@@ -38,6 +39,8 @@ struct State : CopyApi {
     std::recursive_mutex mutex;
     Filter filter;
     std::map<Handle,std::pair<Role,KernelSet>> roles;
+    struct Label { Handle module; unsigned family; };
+    std::map<Handle,Label> labels;
     std::map<const void*,Image> snapshots;
     decltype(&NvAPI_D3D12_LaunchCuKernelChain) launch=nullptr;
     ComPtr<ID3D12Device> device;
@@ -47,6 +50,18 @@ struct State : CopyApi {
 static State& S(){static auto* state=new State;return *state;}
 static thread_local ID3D12GraphicsCommandList* active=nullptr;
 
+static thread_local ID3D12GraphicsCommandList* samplingList=nullptr;
+static thread_local Evidence evidence{};
+void StartSample(ID3D12GraphicsCommandList* list){ evidence={}; samplingList=list; }
+Evidence FinishSample(){ samplingList=nullptr; return evidence; }
+
+static unsigned Family(const char* name){
+    if(!name || !std::strstr(name,"_fp8")) return 0;
+    if(std::strstr(name,"cc_vit_1d_")) return 1;
+    if(std::strstr(name,"swin_")) return 2;
+    if(std::strstr(name,"cc_dec_input_")) return 3;
+    return 0;
+}
 unsigned Mode(){
     static const unsigned mode=[]{
         char value[8]{};
@@ -114,6 +129,7 @@ static NvAPI_Status __cdecl Create(ID3D12Device* dev,Handle module,const char* n
     auto result=s.function(dev,module,name,out);
     if(result==NVAPI_OK && out && *out){
         std::lock_guard guard(s.mutex);
+        s.labels[*out]={module,Family(name)};
         const auto role=RoleOf(name);
         if(role==Role::None) s.roles.erase(*out);
         else s.roles[*out]={role,SetOf(name)};
@@ -122,12 +138,17 @@ static NvAPI_Status __cdecl Create(ID3D12Device* dev,Handle module,const char* n
 }
 static NvAPI_Status __cdecl Destroy(ID3D12Device* dev,Handle fn){
     auto& s=S();
-    {std::lock_guard guard(s.mutex);if(s.roles.erase(fn)) s.filter.Clear();}
+    {std::lock_guard guard(s.mutex);s.labels.erase(fn);if(s.roles.erase(fn)) s.filter.Clear();}
     return s.releaseFunction(dev,fn);
 }
 static NvAPI_Status __cdecl DestroyModule(ID3D12Device* dev,Handle module){
     auto& s=S();
-    {std::lock_guard guard(s.mutex);s.filter.Clear();}
+    {std::lock_guard guard(s.mutex);s.filter.Clear();
+        for(auto it=s.labels.begin();it!=s.labels.end();){
+            if(it->second.module==module){s.roles.erase(it->first);it=s.labels.erase(it);}
+            else ++it;
+        }
+    }
     return s.releaseModule(dev,module);
 }
 static void Sync(ID3D12GraphicsCommandList* list){
@@ -190,10 +211,26 @@ static uint64_t Signature(const LaunchParams& l){
 }
 static NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* list,const LaunchParams* k,NvU32 count){
     auto& s=S();
-    if(!active || list!=active || !k || !count || s.filter.Disabled()) return s.launch(list,k,count);
+    const bool sample=samplingList && list==samplingList;
+    const bool filtering=active && list==active && !s.filter.Disabled();
+    if((!sample && !filtering) || !k || !count) return s.launch(list,k,count);
     std::lock_guard guard(s.mutex);
+    auto submit=[&](const LaunchParams* batch,NvU32 n){
+        const auto rc=s.launch(list,batch,n);
+        if(sample && rc==NVAPI_OK) for(NvU32 i=0;i<n;++i){
+            const auto it=s.labels.find(batch[i].hFunction);
+            switch(it==s.labels.end()?0u:it->second.family){
+                case 1: ++evidence.vit; break;
+                case 2: ++evidence.swin; break;
+                case 3: ++evidence.decoder; break;
+                default: ++evidence.other; break;
+            }
+        }
+        return rc;
+    };
+    if(!filtering) return submit(k,count);
     ++s.calls;
-    if(s.roles.empty()) return s.launch(list,k,count);
+    if(s.roles.empty()) return submit(k,count);
     auto role=[&](const LaunchParams& item){
         auto it=s.roles.find(item.hFunction);
         return it==s.roles.end()?std::pair{Role::None,KernelSet::Unknown}:it->second;
@@ -202,11 +239,11 @@ static NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* list,const LaunchP
     kept.clear();
     ptrdiff_t gap=-1,at=-1,from=-1;
     Copy copy=Copy::None;
-    if(!s.filter.Split(k,count,role,Signature,kept,gap,copy,at,from)) return s.launch(list,k,count);
+    if(!s.filter.Split(k,count,role,Signature,kept,gap,copy,at,from)) return submit(k,count);
     const ptrdiff_t cut=copy==Copy::None?gap:at;
     if(cut>=0){
         if(cut>0){
-            auto rc=s.launch(list,kept.data(),NvU32(cut));
+            auto rc=submit(kept.data(),NvU32(cut));
             if(rc!=NVAPI_OK) return rc;
         }
         Sync(list);
@@ -220,7 +257,7 @@ static NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* list,const LaunchP
         }
     }
     const size_t start=cut<0?0:size_t(cut);
-    return start<kept.size()?s.launch(list,kept.data()+start,NvU32(kept.size()-start)):NVAPI_OK;
+    return start<kept.size()?submit(kept.data()+start,NvU32(kept.size()-start)):NVAPI_OK;
 }
 void* Wrap(unsigned id,void* raw){
     if(!raw || !Mode()) return raw;

@@ -108,7 +108,7 @@ struct NrLook {
         cmd->ResourceBarrier(2,barriers);
     }
 
-    ID3D12Resource* compose(UINT mode,bool reset,bool photo,const LiveNr::PhotoSettings& cfg) {
+    ID3D12Resource* compose(UINT mode,bool reset,bool photo,const LiveNr::PhotoSettings& cfg,float hdrGain) {
         const bool native=lfHdr.native_pq && lfHdr.keep && lfCap.bridge12 &&
             lfCap.bridge12->GetDesc().Width==w && lfCap.bridge12->GetDesc().Height==h;
         if (native && !sceneOut)
@@ -137,7 +137,7 @@ struct NrLook {
         auto uav=[&](ID3D12Resource* t) {
             dev->CreateUnorderedAccessView(t,nullptr,nullptr,cpu); cpu.ptr+=step;
         };
-        const bool automatic=LiveNr::meter.load();
+        const bool automatic=!cfg.builtin && LiveNr::meter.load();
         srv(g.source_copy); srv(nullptr); srv(nullptr,DXGI_FORMAT_R32_FLOAT); srv(nullptr); srv(nullptr); uav(exposure);
         srv(g.source_copy); srv(g.result); srv(hdr?lfCap.bridge12:nullptr); srv(captured?previewTex:nullptr);
         srv(automatic?exposure:nullptr,DXGI_FORMAT_R32G32B32A32_FLOAT); uav(hdr?sceneOut:out);
@@ -193,6 +193,25 @@ struct NrLook {
             shape.highlights=.7f; shape.shadows=.3f; shape.halo=.65f;
             shape.brighten=1.1f; shape.darken=.9f; shape.chroma=.85f; shape.hue=.65f;
             shape.low=1.1f; shape.mid=1.3f; shape.high=.8f;
+        }
+        if (hdr && !photo) shape.amount*=hdrGain;
+        shape.pad3=2;
+        const auto& r=cfg.look;
+        if(cfg.builtin) shape.ev=0.f;
+        if(photo && hdr) {
+            if(!r.keep) shape.skin=0.f;
+            shape.padding=r.lighting*.01f;
+        }
+        // Apply manual shaping after photographic defaults, once per image.
+        if(r.shape && !cfg.builtin && mode!=0) {
+            shape.amount=r.amount*.01f; shape.colour=r.colour*.01f;
+            shape.shadows=r.shadows*.01f; shape.highlights=r.highlights*.01f;
+            shape.tone=r.tone*.01f; shape.detail=r.detail*.01f;
+            shape.pad3=UINT(r.radius); shape.halo=r.halo*.01f;
+            shape.brighten=r.brighten*.01f; shape.darken=r.darken*.01f;
+            shape.hue=r.hue*.01f; shape.chroma=r.chroma*.01f;
+            shape.low=r.low*.01f; shape.mid=r.mid*.01f; shape.high=r.high*.01f;
+            shape.up=r.up*.01f; shape.down=r.down*.01f; shape.limit=r.limit*.01f;
         }
         static_assert(sizeof(shape)==160);
         cmd->SetComputeRoot32BitConstants(1,40,&shape,0);

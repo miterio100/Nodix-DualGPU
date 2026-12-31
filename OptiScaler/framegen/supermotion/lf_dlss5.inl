@@ -2360,15 +2360,42 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         LiveNr::hdrActive=false; LiveNr::samplesReady=0; LiveNr::previewActive=0;
     }
     const auto photoCfg=LiveNr::photoSnapshot();
-    const bool photo=photoCfg.enabled && preset==0 && curve==1 && lookMode==2 && applyLook;
+    const bool photo=!photoCfg.builtin && photoCfg.enabled && preset==0 && curve==1 && lookMode==2 && applyLook;
     if (photoCfg.enabled && (reset || g_inproc_real_count%300==0))
         Trace("[GITC-photo] active=%d preset=%u curve=%u look=%u passes=%u intensities=%.2f/%.2f/%.2f",int(photo),preset,curve,lookMode,passes,
               photoCfg.intensity[0],photoCfg.intensity[1],photoCfg.intensity[2]);
-    const bool tune=live.menu() && LiveNr::overrideNr.load();
-    const float refine=tune ? LiveNr::refinement.load()*.01f : 0.f;
-    const float raw_intensity = photo ? photoCfg.intensity[0] : std::clamp(tune ? LiveNr::intensity.load() : smOpt.dlss5_intensity.load(), 0, 300) / 100.0f;
+    const bool builtin=photoCfg.builtin;
+    const auto& options=photoCfg.look;
+    const bool custom=live.menu() && options.enabled && !builtin;
+    auto passLook=[&](unsigned i){
+        const unsigned index=custom && options.pass[i].follow ? 0u : i;
+        LiveNr::PassLook p{};
+        if(custom) p=options.pass[index];
+        else if(!builtin) {
+            p.style=std::clamp(smOpt.dlss5_style.load(),0,2);
+            p.intensity=std::clamp(smOpt.dlss5_intensity.load(),0,100);
+            p.structure=std::clamp(smOpt.dlss5_structure.load(),0,200);
+            p.tone=std::clamp(smOpt.dlss5_tone.load(),0,200);
+            p.skin=std::clamp(smOpt.dlss5_skin.load(),-100,250);
+            if(photo && options.keep) p.skin=int(100.f*(1.f-photoCfg.skin)+.5f);
+        }
+        if(p.matchSkin) p.skin=p.structure;
+        if(photo) p.intensity=int(photoCfg.intensity[index]*100.f+.5f);
+        return p;
+    };
+    const float firstTone=passLook(0).tone*.01f;
+    const float refine=passLook(1).tone*.01f;
+    const float raw_intensity = builtin || custom || photo || (options.shape && applyLook && lookMode)
+        ? passLook(0).intensity*.01f : std::clamp(smOpt.dlss5_intensity.load(),0,300)*.01f;
     const float net_intensity = std::min(raw_intensity, 1.0f);
-    const float detail_gain   = std::clamp(raw_intensity, 1.0f, 3.0f);
+    // Apply extra gain once, on the signed HDR edit after local SR. Applying
+    // it in the proxy clips highlights and is skipped entirely by receiver SR.
+    const float gain=std::clamp(raw_intensity,1.f,3.f);
+    const float hdrGain=curve && applyLook && lookMode ? gain : 1.f;
+    const float detail_gain=hdrGain>1.f ? 1.f : gain;
+    if (nr && (reset || g_inproc_real_count%300==0))
+        Trace("[NR-controls] model=%c ngxPreset=%u photo=%d look=%u intensity=%.2f tone=%.2f laterTone=%.2f hdrGain=%.2f",
+              preset?'B':'A',preset+1,int(photo),lookMode,net_intensity,firstTone,refine,hdrGain);
     const float denoise       = std::clamp(smOpt.dlss5_denoise.load() / 100.0f, 0.0f, 1.0f);
     const float halo          = denoise * dlss5::kHaloShare;
     const float keep_colors   = std::clamp(smOpt.dlss5_keep_colors.load() / 100.0f, 0.0f, 1.0f);
@@ -2469,7 +2496,27 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     static bool previousScaled=false;
     const bool routeChanged=previousScaled != (scaled!=nullptr);
     previousScaled=scaled!=nullptr;
-    const bool resetExtras = reset || dlss5::g.need_warmup || routeChanged;
+    // Reset temporal history on changes to network controls only.
+    // Composition sliders operate downstream and must not reset NR.
+    static LiveNr::PassLook previousLook[6]{};
+    static unsigned previousCount=0;
+    static int previousUi=1;
+    const int uiCorrection=custom ? options.ui : 1;
+    bool controlsChanged=previousCount!=passes || previousUi!=uiCorrection;
+    previousUi=uiCorrection;
+    previousCount=passes;
+    LiveNr::PassLook bound[6]{};
+    static_assert(dlss5::kMaxPasses<=6);
+    for(unsigned i=0;i<passes;++i) {
+        bound[i]=passLook(i);
+        const auto& p=bound[i];
+        auto& last=previousLook[i];
+        controlsChanged |= p.style!=last.style || p.tone!=last.tone ||
+            p.structure!=last.structure || p.mask!=last.mask || p.skin!=last.skin ||
+            p.intensity!=last.intensity;
+        last=p;
+    }
+    const bool resetExtras = reset || dlss5::g.need_warmup || routeChanged || controlsChanged;
     dlss5::g.params->Reset();
     dlss5::g.params->Set("DLSSNR.Color", nr_color);
     dlss5::g.params->Set("DLSSNR.Output", nr_result);
@@ -2489,14 +2536,29 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     dlss5::g.params->Set("DLSSNR.MVecScaleX", 1.0f);
     dlss5::g.params->Set("DLSSNR.MVecScaleY", 1.0f);
     dlss5::g.params->Set("DLSSNR.Enabled", 1u);
-    dlss5::g.params->Set("DLSSNR.Reset", (reset || dlss5::g.need_warmup) ? 1u : 0u);
-    dlss5::g.params->Set("DLSSNR.Intensity", net_intensity);
-    dlss5::g.params->Set("DLSSNR.LocalToneStrength", std::clamp(tune ? LiveNr::localTone.load() : smOpt.dlss5_tone.load(), 0, 200) / 100.0f);
-    dlss5::g.params->Set("DLSSNR.LocalStructureStrength", std::clamp(tune ? LiveNr::structure.load() : smOpt.dlss5_structure.load(), 0, 200) / 100.0f);
-    dlss5::g.params->Set("DLSSNR.SkinStructureStrength", photo ? 1.f-photoCfg.skin : std::clamp(tune ? LiveNr::skin.load() : smOpt.dlss5_skin.load(), -100, 250) / 100.0f);
-    dlss5::g.params->Set("DLSSNR.UseAutoMask",1u);
-    dlss5::g.params->Set("DLSSNR.Style", static_cast<unsigned>(std::clamp(smOpt.dlss5_style.load(), 0, 2)));
-    dlss5::g.params->Set("DLSSNR.UICorrection", 1u);
+    dlss5::g.params->Set("DLSSNR.Reset", resetExtras ? 1u : 0u);
+    auto bindLook=[&](unsigned i){
+        const auto& p=bound[i];
+        auto* params=dlss5::g.params;
+        params->Set("DLSSNR.Intensity",p.intensity*.01f);
+        params->Set("DLSSNR.LocalToneStrength",p.tone*.01f);
+        params->Set("DLSSNR.LocalStructureStrength",p.structure*.01f);
+        params->Set("DLSSNR.SkinStructureStrength",p.skin*.01f);
+        params->Set("DLSSNR.UseAutoMask",p.mask);
+        params->Set("DLSSNR.Style",unsigned(p.style));
+        params->Set("DLSSNR.UICorrection",uiCorrection);
+        LiveNr::sentSkin[i]=p.skin;
+        LiveNr::sentMask[i]=p.mask;
+        LiveNr::sentUi=uiCorrection;
+        LiveNr::appliedStyle[i]=p.style;
+        LiveNr::appliedIntensity[i]=p.intensity;
+        LiveNr::appliedTone[i]=p.tone;
+        LiveNr::appliedStructure[i]=p.structure;
+        if(resetExtras || g_inproc_real_count%300==0)
+            Trace("[NR-pass] pass=%u style=%d intensity=%d structure=%d tone=%d mask=%d skin=%d ui=%d",
+                  i+1,p.style,p.intensity,p.structure,p.tone,p.mask,p.skin,custom ? options.ui : 1);
+    };
+    bindLook(0);
 
     // NODIX r137: the game's depth, at its own size (its own subrect, as the game's DLSS inputs are handed on).
     ID3D12Resource *depth_tex = localReady ? dlss5::receiverSr.depth :
@@ -2554,7 +2616,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
 
     auto& ec = dlss5::editCache;
     const auto zd = depth_tex ? depth_tex->GetDesc() : D3D12_RESOURCE_DESC{};
-    const bool useEdit = dlss5::EditCache::enabled() && nativeMotion && pingPong &&
+    const bool useEdit = !custom && !builtin && dlss5::EditCache::enabled() && nativeMotion && pingPong &&
         preset == 0 && passes == 3 && !sr && !resetExtras && depth_tex &&
         (zd.Format == DXGI_FORMAT_R32_FLOAT || zd.Format == DXGI_FORMAT_R16_FLOAT) &&
         !(zd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
@@ -2586,10 +2648,23 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
                      (!small_nr || localReady) && !preset && passes==3 && pingPong && !useEdit;
     const bool vitReset = resetHistory || (scaled && scaled->reset) || !vitReady || lastVitFrame+1!=g_inproc_real_count;
     vitReady=false;
+    const bool audit=nr && NodixVit::Mode() && (resetExtras || g_inproc_real_count%120==0);
+    if (audit || resetExtras) for(auto& flags:LiveNr::fp8Evidence) flags=0;
+    unsigned auditPass=0;
     auto evaluatePass = [&](const NVSDK_NGX_Handle* handle, NVSDK_NGX_Result* result) {
+        if (audit) NodixVit::StartSample(lfCore.cmd);
         if(vit) NodixVit::Begin(lfCore.cmd,handle,g_inproc_real_count,vitReset);
         const bool ok=dlss5::EvaluateGuarded(dlss5::g.evaluate,lfCore.cmd,handle,dlss5::g.params,result);
         if(vit) NodixVit::End(ok && !NVSDK_NGX_FAILED(*result));
+        if (audit) {
+            const auto e=NodixVit::FinishSample();
+            const bool success=ok && !NVSDK_NGX_FAILED(*result);
+            const unsigned flags=(e.vit?1u:0u)|(e.swin?2u:0u)|(e.decoder?4u:0u);
+            if(auditPass<6) LiveNr::fp8Evidence[auditPass]=success ? flags : 0u;
+            Trace("[NR-kernels] adapter=%08X model=%c pass=%u ok=%d fp8ViT=%u fp8Swin=%u fp8DecInput=%u other=%u",
+                  unsigned(lfCore.device->GetAdapterLuid().LowPart),preset?'B':'A',++auditPass,int(success),
+                  e.vit,e.swin,e.decoder,e.other);
+        }
         return ok;
     };
     NVSDK_NGX_Result status = NVSDK_NGX_Result_Fail;
@@ -2618,6 +2693,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         params->Set("DLSSNR.MVecScaleY",float(firstSize.h)/float(nh));
         params->Set("DLSSNR.Reset",(resetHistory || scaled->reset) ? 1u : 0u);
     }
+    if (!scaleFirst && resetHistory) dlss5::g.params->Set("DLSSNR.Reset",1u);
     if (timing) dlss5::nrTimer.stamp(0);
     if (!evaluatePass(scaleFirst ? scaled->handles[dlss5::firstSlot] : dlss5::g.feature, &status))
     {
@@ -2703,14 +2779,13 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
                 // Guide textures remain native. Motion is in native pixels.
                 params->Set("DLSSNR.MVecScaleX",float(size.w)/float(nw));
                 params->Set("DLSSNR.MVecScaleY",float(size.h)/float(nh));
-                params->Set("DLSSNR.LocalToneStrength",refine);
                 params->Set("DLSSNR.Reset",(resetHistory || scaled->reset) ? 1u : 0u);
             } else {
                 ++groups;
             }
             NVSDK_NGX_Result extra=NVSDK_NGX_Result_Fail;
             if (timing) dlss5::nrTimer.stamp(2*i+2);
-            if (photo) dlss5::g.params->Set("DLSSNR.Intensity",photoCfg.intensity[i+1]);
+            bindLook(i+1);
             if (!evaluatePass(scaled->handles[i],&extra)) {
                 rejectHalf();
                 scaled->failed=true;
@@ -2749,10 +2824,9 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             dlss5::g.params->Set("DLSSNR.Color", nr_result);
             dlss5::g.params->Set("DLSSNR.Output", otherTarget);
             dlss5::g.params->Set("DLSSNR.Reset", resetHistory ? 1u : 0u);
-            dlss5::g.params->Set("DLSSNR.LocalToneStrength", refine);
             NVSDK_NGX_Result extra_res = NVSDK_NGX_Result_Fail;
             if (timing) dlss5::nrTimer.stamp(2*i+2);
-            if (photo) dlss5::g.params->Set("DLSSNR.Intensity",photoCfg.intensity[i+1]);
+            bindLook(i+1);
             if (!evaluatePass(dlss5::g.extras[i], &extra_res))
             {
                 rejectHalf();
@@ -3035,7 +3109,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     else
         dlss5::g.finish_hist_valid = false;
 
-    auto* displayResult=applyLook ? dlss5::nrLook.compose(lookMode,reset,photo,photoCfg) : dlss5::g.result;
+    auto* displayResult=applyLook ? dlss5::nrLook.compose(lookMode,reset,photo,photoCfg,hdrGain) : dlss5::g.result;
     const bool borrowOutput=hdrLocal && sr_done && (directOutput || fuse);
     if (!borrowOutput && !curve) {
     D3D12_RESOURCE_BARRIER copy_in[] = {
@@ -3083,6 +3157,10 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     }
     LiveNr::activeLook=applyLook ? lookMode : 0;
     LiveNr::photoActive=photo;
+    LiveNr::effectiveTone=int(firstTone*100.f+.5f);
+    LiveNr::effectiveLaterTone=int(refine*100.f+.5f);
+    LiveNr::effectiveGain=(!applyLook || !lookMode) ? 100 :
+        (options.shape && !builtin) ? options.amount : photo ? 125 : int(hdrGain*100.f+.5f);
     LiveNr::model=nr ? int(preset) : -1;
     dlss5::nrTimer.submittedMark = fence;
     dlss5::nrTimer.pending = timedPasses;

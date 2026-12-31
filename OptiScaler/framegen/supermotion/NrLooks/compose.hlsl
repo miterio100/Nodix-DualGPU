@@ -45,7 +45,7 @@ float3 GitcChange(int2 p,float3 src,bool sdr) {
     float3 low=0;
     float peak=field.w, weightSum=0;
     [loop] for(int y=-1;y<=1;++y) [loop] for(int x=-1;x<=1;++x) {
-        int2 q=clamp(p+int2(x,y)*2,int2(0,0),hi);
+        int2 q=clamp(p+int2(x,y)*max(1,int(reservedValue)),int2(0,0),hi);
         float4 f=EditAt(q);
         float w=exp2(-abs(field.w-f.w)*2);
         low+=f.xyz*w; weightSum+=w; peak=max(peak,f.w);
@@ -124,7 +124,7 @@ float3 PhotoFinish(int2 p,float2 uv,float3 src,float3 result) {
     float2 baseChroma=key.yz*clamp(lab.x/max(.04,key.x),.65,1.4);
     lab.yz=lerp(lab.yz,baseChroma,anchor);
     lab.yz*=1-.10*smoothstep(.1,.30,length(lab.yz));
-    lab.x=lerp(lab.x,key.x,.4*protect);
+    lab.x=lerp(lab.x,key.x,(1-.6*photoPadding)*protect);
     float3 rgb=OkLabToLinear(lab)*exp2(localContrast*mid*band*(1-protect));
     rgb+=glow*(bloomAmount*.0125*smoothstep(.001,.04,y));
     // Continuous shoulder above diffuse white. Retain super-white range and hue.

@@ -3492,6 +3492,10 @@ static void SyncDlss5ForEngine(Config* cfg)
     smOpt.dlss5_model.store(nrModelOverride>=0 ? nrModelOverride :
         static_cast<int>(std::min<uint32_t>(cfg->DlssNrPreset.value_or_default(), 1u)));
     smOpt.dlss5_style.store(static_cast<int>(std::min<uint32_t>(cfg->DlssNrStyle.value_or_default(), 2u)));
+    // Refresh these before either Dual GPU sizing branch returns.
+    smOpt.dlss5_intensity.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrIntensity.value_or_default() * 100.0f)), 0, 300));
+    smOpt.dlss5_tone.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrLocalTone.value_or_default() * 100.0f)), 0, 200));
+    smOpt.dlss5_structure.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrLocalStructure.value_or_default() * 100.0f)), 0, 200));
     // Process-local A/B override. Leave the saved menu setting untouched.
     static const int nrPassOverride = []() -> int {
         char v[4]{};
@@ -3514,9 +3518,6 @@ static void SyncDlss5ForEngine(Config* cfg)
         std::clamp(static_cast<int>(cfg->DlssNrPasses.value_or_default()), 1, 6));
     static const bool fullScale = DualFrameRelay::enabled("NODIX_NR_FULL_SCALE");
     smOpt.dlss5_scale.store(fullScale ? 100 : std::clamp(static_cast<int>(std::lround(cfg->DlssNrWorkingScale.value_or_default() * 100.0f)), 25, 100));
-    smOpt.dlss5_intensity.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrIntensity.value_or_default() * 100.0f)), 0, 300));
-    smOpt.dlss5_tone.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrLocalTone.value_or_default() * 100.0f)), 0, 200));
-    smOpt.dlss5_structure.store(std::clamp(static_cast<int>(std::lround(cfg->DlssNrLocalStructure.value_or_default() * 100.0f)), 0, 200));
 }
 
 void SuperMotionFG_Dx12::SyncOptionsFromConfig()

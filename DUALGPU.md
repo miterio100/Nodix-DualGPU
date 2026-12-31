@@ -34,6 +34,30 @@ Bloom, Vignette and Grain are original receiver effects, not ReShade FX files.
 These six controls accept percentages. Grain is fixed in screen space.
 The package defaults to three 67% passes with local SR and residual.
 
+## Model A and receiver diagnostics
+
+Use Play.NODIX_NR_MODEL=A under [NodixStartup] for Quality. The receiver
+requests NGX preset 1 for the main and additional features. This is a model
+hint. Fp16=true under [NodixDual] selects the intermediate texture format.
+Neither setting forces the precision of every operation in NVIDIA's runtime.
+
+With Play.NODIX_VIT_MODE=1, [NR-kernels] samples successful NVAPI chain
+submissions in each receiver evaluation after reuse filtering. Counts cover
+recognized FP8 names in ViT, Swin and decoder input. Other includes unknown
+functions. Zero can also mean reuse or a different dispatch path. Check
+[NR-controls] for requested tone and gain, [NR-FP16] for accepted passes
+and [NR-delta] for actual input/output differences in model space. The latter
+samples every 300 frames in FP16 or every 30 with frequent measurement on.
+These samples do not measure final display luminance.
+
+For a controlled comparison use the same scene, disable Photorealistic,
+set [DlssNr] Intensity=1.0, and compare one and three passes at the same
+resolution. Later passes inherit LocalTone unless overridden. To reproduce
+the previous later tone set Later pass tone to zero in the live controls.
+Intensity above 1 boosts the edit in RenoDX and GITC Normal FP16 composition
+after optional receiver SR. Photorealistic has separate pass weights.
+Original | Processed also includes receiver SR and sharpening.
+
 ## Optional FP16 multipass on the receiver
 
 Under Dual GPU, enable menu control and FP16 multipass on RTX 5080. Select NR input curve and save settings.
@@ -896,7 +920,7 @@ the profile to [NodixDual]. UseMenu=false preserves launcher pass controls.
 - In Dual GPU select GITC or RenoDX to access the comparison controls.
   Raw NR on left takes one optional copy before local SR and grading.
   Measure input vs output samples 4096 matched texels per accepted pass
-  every 30 frames. The readback waits for a completed fence without blocking.
+  every 30 frames in frequent mode. The readback waits for a completed fence without blocking.
   Mean absolute RGB and maximum absolute channel differences are percentages
   of the model code range, not HDR luminance or a quality score. See [NR-delta].
   Select Off and uncheck measurement after debugging. Both default off.
@@ -905,3 +929,15 @@ the profile to [NodixDual]. UseMenu=false preserves launcher pass controls.
 - GitcStateBatch=true batches transitions. TransferOverlap=true preserves
   overlap. The other four GITC experiments default to off. Explicit launcher
   overrides still win for experiment switches.
+
+### Dual GPU / receiver Look
+
+Use Mine for saved settings. Built-in NR defaults temporarily bypasses the custom pass controls, photographic finish, exposure and custom shaping. It keeps resolution, model, SR, sharpness and presentation unchanged. Use Original | Processed in native HDR to compare against the original 4090 frame.
+
+Custom pass settings require menu control. Follow Pass 1 inherits network controls and photographic intensity, independently of size. Photorealistic uses its own intensity rows. Skin follows structure copies the structure slider. Style A/B/C does not change the network model. The skin-tone protection and lighting controls are a local colour approximation, without the extra character evaluation from Uplift.
+
+Custom result shaping takes precedence over photographic defaults. Edit strength is a multiplier on the change, independent of NGX intensity. Setting it to zero does not disable local SR, lens effects or sharpening. Preview raw passes separately. The status reports sent controls and accepted pass count, not proof of a visual change or full FP8 execution.
+
+Save Settings persists [GITC] ReceiverLook. Slots v2 include this data. Loading v1 restores legacy controls and resets custom shaping. Preview states are session only.
+
+For runtime validation keep a fixed scene, compare Mine and Built-in, toggle Follow on pass 2, vary one intensity at a time, compare raw passes against the 4090 original, then check the signed edits and guards on shadow and highlight detail. Repeat at native and reduced resolution. Save, reload a slot and restart to confirm persistence. Check [NR-pass] and the sampled differences separately.
