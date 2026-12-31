@@ -491,7 +491,7 @@ void main(uint3 p : SV_DispatchThreadID) {
         pipe.CS={code->GetBufferPointer(),code->GetBufferSize()};
         return RELAY_OK(neural->CreateComputePipelineState(&pipe,IID_PPV_ARGS(&pso)));
     }
-    bool motion(Slot& s, const SuperMotionNativeFrameData& frame)
+    bool motion(Slot& s, const SuperMotionNativeFrameData& frame, ID3D12GraphicsCommandList* earlyList=nullptr)
     {
         // Keep FG's native low-res vectors intact. NR consumes full-size pixel displacements.
         if (!frame.velocity || frame.isJitteredMV) return true;
@@ -514,7 +514,7 @@ void main(uint3 p : SV_DispatchThreadID) {
         neural->CreateShaderResourceView(s.local[1].Get(),nullptr,cpu);
         cpu.ptr+=neural->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         neural->CreateUnorderedAccessView(s.motion.Get(),nullptr,nullptr,cpu);
-        auto* list=s.receive.list.Get();
+        auto* list=earlyList ? earlyList : s.receive.list.Get();
         auto* heap=s.views.Get();
         list->SetDescriptorHeaps(1,&heap);
         list->SetComputeRootSignature(root.Get());

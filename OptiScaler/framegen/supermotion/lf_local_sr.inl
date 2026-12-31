@@ -86,7 +86,7 @@ struct LocalSuperResolution {
         lfCore.cmd->ResourceBarrier(n,b);
     }
 
-    bool run(UINT mode,ID3D12Resource* color,bool reset) {
+    bool run(UINT mode,ID3D12Resource* color,bool reset,ID3D12Resource* anchor,bool fused) {
         constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         const auto now=GetTickCount64();
@@ -119,10 +119,10 @@ struct LocalSuperResolution {
         sync.UAV.pResource=target;
         lfCore.cmd->ResourceBarrier(1,&sync);
         if (NVSDK_NGX_FAILED(result)) return reject("evaluate",result);
-        if (mode>=2) {
+        if (mode>=2 && !fused) {
             b=Barrier(target,write,read);
             lfCore.cmd->ResourceBarrier(1,&b);
-            ScaleResolve(0,g.source_copy,g.net_in,target,g.result,depth,g.nw,g.nh,true,mode==3,jx,jy);
+            ScaleResolve(0,anchor,g.net_in,target,g.result,depth,g.nw,g.nh,true,mode==3,jx,jy);
             b=Barrier(target,read,write);
             lfCore.cmd->ResourceBarrier(1,&b);
         }

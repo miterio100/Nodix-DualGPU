@@ -18,9 +18,10 @@ int main(){
     if(!is("NODIX_ALLOCATOR_RING","6") || !is("NODIX_RECEIVER_COPY_QUEUE","1") ||
        !is("NODIX_TRIPLE_FG","1") || !is("NODIX_NR_MODEL","A") || !is("NODIX_NR_PASS2_Y","67") ||
        !is("NODIX_NR_PASS_TIMING","0")) return 2;
-    const char* hdrKeys[] = { "NODIX_HDR_ASYNC", "NODIX_HDR_RING", "NODIX_HDR_DESCRIPTOR_RING", "NODIX_HDR_BATCH_FG", "NODIX_HDR_DIRECT_RESOLVE" };
+    const char* hdrKeys[] = { "NODIX_HDR_ASYNC", "NODIX_HDR_RING", "NODIX_HDR_DESCRIPTOR_RING", "NODIX_HDR_BATCH_FG", "NODIX_HDR_DIRECT_RESOLVE", "NODIX_NR_DIRECT_INPUT", "NODIX_NR_DIRECT_OUTPUT", "NODIX_HDR_FUSED_RESIDUAL", "NODIX_DEFER_COLOR_WAIT", "NODIX_EARLY_AUX_DMA" };
     for (auto key : hdrKeys) {
-        if (!is(key,"0") || !NodixStartup::valid(key,"1") || NodixStartup::valid(key,"2")) return 3;
+        const char* expected = !strcmp(key, "NODIX_HDR_ASYNC") ? "1" : "0";
+        if (!is(key,expected) || !NodixStartup::valid(key,"1") || NodixStartup::valid(key,"2")) return 3;
     }
     return 0;
 }

@@ -17,6 +17,12 @@ static const HdrOptions& HdrFlags()
         DualFrameRelay::enabled("NODIX_HDR_DIRECT_RESOLVE")};
     return flags;
 }
+static bool HdrPagedViews()
+{
+    static const bool borrowed=DualFrameRelay::enabled("NODIX_NR_DIRECT_OUTPUT") ||
+        DualFrameRelay::enabled("NODIX_HDR_FUSED_RESIDUAL");
+    return HdrFlags().descriptors || borrowed;
+}
 static ID3D12Resource *hdr_targets[3]{};
 static unsigned hdr_next = 0;
 struct HdrViews {
@@ -89,14 +95,19 @@ static bool HdrPipelineReady(UINT w, UINT height, DXGI_FORMAT format)
     if (FAILED(status))
     { Trace("[hdr] shader build %s", diag ? (char *)diag->GetBufferPointer() : "failed"); return false; }
     D3D12_DESCRIPTOR_RANGE table[2] = {
-        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0},
-        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3}};
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 5}};
     D3D12_ROOT_PARAMETER params[2] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[0].DescriptorTable = {2, table};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[1].Constants = {0, 0, 4};
-    D3D12_ROOT_SIGNATURE_DESC rs = {2, params};
+    D3D12_STATIC_SAMPLER_DESC linearClamp{};
+    linearClamp.Filter=D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    linearClamp.AddressU=linearClamp.AddressV=linearClamp.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    linearClamp.MaxAnisotropy=1;
+    linearClamp.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
+    D3D12_ROOT_SIGNATURE_DESC rs = {2, params, 1, &linearClamp};
     if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, signature.put(), diag.put())))
         return false;
     if (FAILED(lfCore.device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
@@ -107,7 +118,7 @@ static bool HdrPipelineReady(UINT w, UINT height, DXGI_FORMAT format)
     if (FAILED(lfCore.device->CreateComputePipelineState(&ps, IID_PPV_ARGS(&hdr_pso)))) return false;
     D3D12_DESCRIPTOR_HEAP_DESC heap = {};
     heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heap.NumDescriptors = HdrFlags().descriptors ? 4 * GpuCore::kRing : 4;
+    heap.NumDescriptors = HdrPagedViews() ? 7 * GpuCore::kRing : 7;
     heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(lfCore.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&hdr_heap)))) return false;
     const auto& f = HdrFlags();
@@ -145,21 +156,24 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
     if (!CmdOpen()) return false;
     // CmdOpen retires the allocator's fence before its descriptor page is reused.
     const int slot = lfCore.ring_slot;
-    const UINT page = f.descriptors ? UINT(slot) : 0;
+    const UINT page = HdrPagedViews() ? UINT(slot) : 0;
     auto& view = hdr_views[page];
     const UINT step_bytes = lfCore.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpu_at = hdr_heap->GetCPUDescriptorHandleForHeapStart();
-    cpu_at.ptr += SIZE_T(page) * 4 * step_bytes;
+    cpu_at.ptr += SIZE_T(page) * 7 * step_bytes;
     auto gpu_at = hdr_heap->GetGPUDescriptorHandleForHeapStart();
-    gpu_at.ptr += UINT64(page) * 4 * step_bytes;
+    gpu_at.ptr += UINT64(page) * 7 * step_bytes;
 
-    ID3D12Resource *inputs[] = {lfCap.bridge12, lfCap.rgba, pipe.picture.gpu_tex};
+    auto* borrowed=bypass ? nullptr : lfHdr.edited;
+    const bool fused=borrowed && lfHdr.reduced;
+    ID3D12Resource *inputs[] = {lfCap.bridge12, lfCap.rgba, borrowed ? borrowed : pipe.picture.gpu_tex,
+        fused ? lfHdr.reduced : nullptr, fused ? lfHdr.guide : nullptr};
     // Immutable views may be shared until the binding changes. Never cache a
     // direct UAV because FG can recreate its history at the same address.
-    const bool synchronousTable = !f.descriptors && !batch && !f.async;
-    if (synchronousTable || direct || view.dst != dst || view.src != inputs[0] ||
+    const bool synchronousTable = !HdrPagedViews() && !batch && !f.async;
+    if (borrowed || synchronousTable || direct || view.dst != dst || view.src != inputs[0] ||
         view.proxy != inputs[1] || view.edited != inputs[2]) {
-        if (!f.descriptors && hdr_last_slot >= 0) {
+        if (!HdrPagedViews() && hdr_last_slot >= 0) {
             const auto mark = lfCore.allocator_mark[hdr_last_slot];
             if (mark && lfCore.timeline->GetCompletedValue() < mark) {
                 const double start = PhaseClock();
@@ -171,11 +185,12 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
             }
         }
         ++hdr_stats.rewrites;
-        view = {inputs[0], inputs[1], inputs[2], direct ? nullptr : dst};
-        for (auto *input : inputs)
+        view = {inputs[0], inputs[1], inputs[2], (direct || borrowed) ? nullptr : dst};
+        for (UINT i=0;i<5;++i)
         {
+            auto* input=inputs[i];
             D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
-            srv.Format = input->GetDesc().Format;
+            srv.Format = input ? input->GetDesc().Format : (i==4 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
             srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             srv.Texture2D.MipLevels = 1;
@@ -186,7 +201,13 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
         uav_view.Format = dst->GetDesc().Format;
         uav_view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         lfCore.device->CreateUnorderedAccessView(dst, nullptr, &uav_view, cpu_at);
+        cpu_at.ptr+=step_bytes;
+        uav_view.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        lfCore.device->CreateUnorderedAccessView(fused ? lfHdr.resolved : nullptr,nullptr,&uav_view,cpu_at);
     }
+    constexpr auto write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (borrowed) { auto b=Barrier(borrowed,write,read); lfCore.cmd->ResourceBarrier(1,&b); }
     hdr_last_slot = slot;
     D3D12_RESOURCE_BARRIER barriers_in[] = {
         Barrier(dst, rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -200,9 +221,16 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
     lfCore.cmd->SetComputeRootDescriptorTable(0, gpu_at);
     struct { float white; UINT bypass, split, hdr; } constants = {
         lfHdr.paper_white, bypass ? 1u : 0u, UINT_MAX,
-        (lfHdr.keep ? 1u : 0u) | (pq ? 2u : 0u) | (lfHdr.native_pq ? 8u : 0u)};
+        (lfHdr.keep ? 1u : 0u) | (pq ? 2u : 0u) | (lfHdr.native_pq ? 8u : 0u) | (fused ? 16u : 0u)};
     lfCore.cmd->SetComputeRoot32BitConstants(1, 4, &constants, 0);
     lfCore.cmd->Dispatch((w+7)/8, (height+7)/8, 1);
+    if (borrowed) { auto b=Barrier(borrowed,read,write); lfCore.cmd->ResourceBarrier(1,&b); }
+    if (fused) {
+        D3D12_RESOURCE_BARRIER sync{};
+        sync.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        sync.UAV.pResource=lfHdr.resolved;
+        lfCore.cmd->ResourceBarrier(1,&sync);
+    }
     D3D12_RESOURCE_BARRIER barriers_out[] = {
         Barrier(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest),
         Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)};

@@ -71,6 +71,10 @@ float Brightest(float3 v) { return max(0, max(v.r, max(v.g, v.b))); }
 Texture2D<float4> screenPic : register(t0);
 Texture2D<float4> netBefore : register(t1);
 Texture2D<float4> netAfter : register(t2);
+Texture2D<float4> reducedPic : register(t3);
+Texture2D<float> guidePic : register(t4);
+SamplerState linearClamp : register(s0);
+RWTexture2D<float4> resolvedPic : register(u1);
 RWTexture2D<float4> target : register(u0);
 cbuffer Output : register(b0) { float white; uint untouched; uint divider; uint displayMode; };
 
@@ -91,7 +95,24 @@ void CSMain(uint3 cell : SV_DispatchThreadID)
     if (cell.x >= w || cell.y >= h) return;
     float3 screen = screenPic.Load(int3(cell.xy, 0)).rgb;
     float3 before = SrgbToLinear(netBefore.Load(int3(cell.xy, 0)).rgb);
-    float3 after = SrgbToLinear(netAfter.Load(int3(cell.xy, 0)).rgb);
+    float3 edited = netAfter.Load(int3(cell.xy, 0)).rgb;
+    if (displayMode & 16) {
+        // Match ScaleResolve mode 2, including the UNORM8 round trip for FG.
+        float2 uv=(float2(cell.xy)+0.5)/float2(w,h);
+        float4 base=netBefore.Load(int3(cell.xy,0));
+        float3 change=clamp(base.rgb-reducedPic.SampleLevel(linearClamp,uv,0).rgb,-.06,.06);
+        uint zw,zh;
+        guidePic.GetDimensions(zw,zh);
+        int2 hi=int2(zw,zh)-1;
+        int2 q=min(int2(uv*float2(zw,zh)),hi);
+        float z=guidePic[q];
+        float dx=max(abs(z-guidePic[max(q-int2(1,0),0)]),abs(z-guidePic[min(q+int2(1,0),hi)]));
+        float dy=max(abs(z-guidePic[max(q-int2(0,1),0)]),abs(z-guidePic[min(q+int2(0,1),hi)]));
+        change*=1.0-smoothstep(.02,.09,max(dx,dy)/max(abs(z),.001));
+        edited=round(saturate(edited+change)*255.0)/255.0;
+        resolvedPic[cell.xy]=float4(edited,base.a);
+    }
+    float3 after = SrgbToLinear(edited);
     bool keep = untouched || (divider != 0xffffffff && cell.x < divider);
     if (displayMode & 8) {
         if ((displayMode & 2) && (keep || all(before == after))) {

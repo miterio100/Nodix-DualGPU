@@ -2356,7 +2356,17 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     if (!CmdOpen()) return false;
     if (rotateNr) dlss5::spareNr.rotate();
 
-    if (!from_source_copy && nr)
+    static const bool directInput=DualFrameRelay::enabled("NODIX_NR_DIRECT_INPUT");
+    static const bool directOutput=DualFrameRelay::enabled("NODIX_NR_DIRECT_OUTPUT");
+    static const bool fuseResidual=DualFrameRelay::enabled("NODIX_HDR_FUSED_RESIDUAL");
+    const bool hdrLocal=lfHdr.native_pq && lfHdr.keep && nr && localReady && localMode==2 &&
+        !from_source_copy && !native_here && !wait_gpu && !applyLook && !dlss5::EditCache::enabled();
+    const bool borrowInput=hdrLocal && directInput;
+    const bool fuse=hdrLocal && fuseResidual && !denoise_active && !finish_active &&
+        lfCap.rgba && lfCap.rgba->GetDesc().Width==pic_w && lfCap.rgba->GetDesc().Height==pic_h;
+    auto* inputAnchor=borrowInput ? pipe.picture.gpu_tex : dlss5::g.source_copy;
+    if (borrowInput) dlss5::g.has_source_copy=false;
+    if (!borrowInput && !from_source_copy && nr)
     {
         D3D12_RESOURCE_BARRIER save_in[] = {
             Barrier(pipe.picture.gpu_tex,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -2389,7 +2399,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             dlss5::DispatchResize(g_dlss5_native.tex, g_dlss5_native.w, g_dlss5_native.h, dlss5::g.net_in, nw, nh,
                                   g_dlss5_native.format);
         else
-            dlss5::DispatchResize(dlss5::g.source_copy, pic_w, pic_h, dlss5::g.net_in, nw, nh);
+            dlss5::DispatchResize(inputAnchor, pic_w, pic_h, dlss5::g.net_in, nw, nh);
         static bool told_native = false;
         if (native_in && !told_native)
         {
@@ -2832,7 +2842,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     // DLSS 5 was given (one estimate for both). Should it fail, the picture is composed as before.
     bool sr_done = false;
     if (localReady) {
-        sr_done=dlss5::receiverSr.run(localMode,nr_result,reset || LiveNr::accepted.load()!=passes);
+        sr_done=dlss5::receiverSr.run(localMode,nr_result,reset || LiveNr::accepted.load()!=passes,inputAnchor,fuse);
         LiveNr::activeLocal=sr_done ? localMode : 0u;
         // Never publish an un-reconstructed jittered frame on a failed evaluation.
         if (!sr_done && havePre) {
@@ -2948,7 +2958,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         if (halo_active)
         {
             dlss5::RunHaloFilter(nr_color, nr_result, nw, nh, halo, mv_tex, nw, nh);
-            dlss5::DispatchDetail(dlss5::g.source_copy, nr_color, nr_result, dlss5::g.halo_dc, dlss5::g.result,
+            dlss5::DispatchDetail(inputAnchor, nr_color, nr_result, dlss5::g.halo_dc, dlss5::g.result,
                                   pic_w, pic_h, detail_gain, halo, keep_colors, low_light);
             D3D12_RESOURCE_BARRIER hback = Barrier(dlss5::g.halo_dc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2956,7 +2966,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         }
         else
         {
-            dlss5::DispatchDetail(dlss5::g.source_copy, nr_color, nr_result, nullptr, dlss5::g.result,
+            dlss5::DispatchDetail(inputAnchor, nr_color, nr_result, nullptr, dlss5::g.result,
                                   pic_w, pic_h, detail_gain, 0.0f, keep_colors, low_light);
         }
         D3D12_RESOURCE_BARRIER back = Barrier(nr_result, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -2980,11 +2990,14 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     };
     lfCore.cmd->ResourceBarrier(_countof(copy_in), copy_in);
     lfCore.cmd->CopyResource(pipe.picture.gpu_tex, displayResult);
+    const bool borrowOutput=hdrLocal && sr_done && (directOutput || fuse);
+    if (!borrowOutput) {
     D3D12_RESOURCE_BARRIER copy_out[] = {
         Barrier(displayResult,       D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         Barrier(pipe.picture.gpu_tex,  D3D12_RESOURCE_STATE_COPY_DEST,   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
     };
     lfCore.cmd->ResourceBarrier(_countof(copy_out), copy_out);
+    }
 
     if (timedPasses)
         lfCore.cmd->ResolveQueryData(dlss5::nrTimer.queries, D3D12_QUERY_TYPE_TIMESTAMP, 0,
@@ -2993,6 +3006,18 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     if (!fence) { dlss5::editCache.valid=false; return false; }
     dlss5::g.last_fence = fence;
     if (scaled) scaled->mark=fence;
+    if (borrowOutput) {
+        lfHdr.edited=fuse ? dlss5::g.raw : displayResult;
+        lfHdr.resolved=displayResult;
+        lfHdr.reduced=fuse ? dlss5::g.net_in : nullptr;
+        lfHdr.guide=fuse ? dlss5::receiverSr.depth : nullptr;
+    }
+    static int lastPath=-1;
+    const int path=int(borrowInput)+2*int(borrowOutput)+4*int(fuse && sr_done);
+    if (lastPath!=path) {
+        lastPath=path;
+        Trace("[HDR-path] directInput=%d directOutput=%d fusedResidual=%d",int(borrowInput),int(borrowOutput),int(fuse && sr_done));
+    }
     LiveNr::activeLook=applyLook ? lookMode : 0;
     dlss5::nrTimer.submittedMark = fence;
     dlss5::nrTimer.pending = timedPasses;

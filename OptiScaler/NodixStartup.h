@@ -28,6 +28,10 @@ inline bool valid(const char* key,const char* value) {
 template<class Ini> Result load(const Ini& ini) {
     static constexpr const char* keys[]={
         "NODIX_HDR_ASYNC",
+        "NODIX_NR_DIRECT_INPUT",
+        "NODIX_NR_DIRECT_OUTPUT",
+        "NODIX_HDR_FUSED_RESIDUAL",
+        "NODIX_DEFER_COLOR_WAIT",
         "NODIX_HDR_RING",
         "NODIX_HDR_DESCRIPTOR_RING",
         "NODIX_HDR_BATCH_FG",

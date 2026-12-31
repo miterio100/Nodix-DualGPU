@@ -85,6 +85,8 @@ struct HdrState
     bool float_frames = false;
     bool native_pq = false;
     bool apply_nr = false;
+    // Borrowed from the current NR submission until this frame's HDR/FG commands.
+    ID3D12Resource *edited=nullptr, *reduced=nullptr, *guide=nullptr, *resolved=nullptr;
     bool keep = false;
     float paper_white = 1.0f;
 };

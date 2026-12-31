@@ -78,8 +78,8 @@
         const bool pipeline=copy && DualStartup().overlap;
         // The receiver COPY queue can fetch the guides against their own
         // cross-adapter fence while the producer is preparing colour.
-        splitPlanes |= pipeline;
-        decodeEarly |= pipeline;
+        splitPlanes |= pipeline || advance;
+        decodeEarly |= pipeline || advance;
         if (!(advance || releaseEarly || splitPlanes || decodeEarly || copy || enabled("NODIX_PLANE_CONTROL"))) return true;
         if (!asyncCopy || !codec.ready || !codec.z || !codec.mv || codec.rgb ||
             earlyColor || splitColor || nativeColor || directCopy || directMV || batch) {
@@ -249,7 +249,11 @@
         return best;
     }
     void ahead(Texture* mv,Texture* z,UINT64 ticket) {
-        if (broken || !compatible(mv,z)) return;
+        if (broken || !ticket || !compatible(mv,z)) return;
+        // Multiple submissions can report the same guide pair before Present.
+        for (const auto& j:exports)
+            if (!j.retired && j.ticket==ticket && j.gpu.source[1].Get()==mv &&
+                j.gpu.source[2].Get()==z) return;
         auto* job=available();
         if (!job) { ++skipped; return; }
         if (!stage(*job,mv,z,ticket)) broken=true;
@@ -436,11 +440,16 @@
         s.traced=stages();
         s.planeSample=profile || adaptivePcie;
         nrMotion=nullptr;
-        if (!motion(s,data) || RELAY_FAILED(out->Close()) || RELAY_FAILED(s.copy.list->Close()) ||
+        // Motion reads only local guides. Keep the colour wait before its first consumer.
+        static const bool deferColor=enabled("NODIX_DEFER_COLOR_WAIT");
+        const bool earlyMotion=deferColor && receiver && splitPlanes && decodeEarly;
+        if (!motion(s,data,earlyMotion ? decode : nullptr) || RELAY_FAILED(out->Close()) || RELAY_FAILED(s.copy.list->Close()) ||
             RELAY_FAILED(s.download.list->Close()) || RELAY_FAILED(in->Close()) ||
             (cut && (RELAY_FAILED(s.sendTail.list->Close()) || RELAY_FAILED(s.fetchTail.list->Close()))) ||
             (receiver && RELAY_FAILED(s.fetchColor.list->Close())) ||
             (decodeEarly && RELAY_FAILED(s.decode.list->Close()))) return false;
+        if (earlyMotion && nrMotion && (seq<2 || seq%600==0))
+            LOG_INFO("[DualGPU] motion before color wait seq={}",seq+1);
         ++seq;
         if (rendered && RELAY_FAILED(producerQueue->Signal(rendered.Get(),seq))) return false;
         const bool pipeline=receiver && DualStartup().overlap;

@@ -1,6 +1,26 @@
 # DualGPU 4090 + 5080 (experimental D3D12 fork)
 
+## Async HDR transfer and composition profiles
+
+Keep Play.NODIX_HDR_ASYNC=1 and the same GPU assignments. In [NodixStartup]
+restart after changing these Play keys. Compare all zero, each alone, and all one.
+
+| Play key | Work affected |
+| --- | --- |
+| Play.NODIX_NR_DIRECT_INPUT | Read the captured proxy directly instead of saving a repaint copy. |
+| Play.NODIX_NR_DIRECT_OUTPUT | Feed the receiver result to HDR and FG without copying back to the proxy. |
+| Play.NODIX_HDR_FUSED_RESIDUAL | Resolve local SR residual in the PQ pass. Includes the direct output path when eligible. |
+| Play.NODIX_EARLY_AUX_DMA | Stage matched depth and velocity before Present, with separate transfer and decode. |
+| Play.NODIX_DEFER_COLOR_WAIT | Record NR motion conversion on the guide list before waiting for color. |
+
+Use native HDR10, LocalSr=2, Look=0, reduced NR, FG on and Edit Cache off.
+Denoise and finishing require a separate resolve. Check [HDR-path] for effective
+paths, prePresentHits for guide matches and motion before color wait for early
+motion with Receiver COPY and Transfer Overlap. All five switches default off.
+
 ## Native HDR10 experiments
+
+The default play profile enables only Play.NODIX_HDR_ASYNC among these five options.
 
 Set the following Play keys under [NodixStartup] in OptiScaler.ini and restart Darner.
 No CMD is required. Use zero for every key for the baseline, one key at a time

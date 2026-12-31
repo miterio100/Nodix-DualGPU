@@ -3615,7 +3615,14 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     // A motion field of the engine's is put at rest where the captured picture
     // did not change since the real frame before (lf_fg_still.inl). After a
     // cut or a pause there is no "before" to compare with.
-    if (before && MotionGiven()) ep.pMVecs = FgStillCalm(lfCore.cmd, v.picture.gpu_tex, before->full.get(), ep.pMVecs);
+    if (before && MotionGiven()) {
+        auto* proxy=lfHdr.apply_nr ? lfHdr.resolved : nullptr;
+        constexpr auto uav=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if (proxy) { auto b=Barrier(proxy,uav,read); lfCore.cmd->ResourceBarrier(1,&b); }
+        ep.pMVecs = FgStillCalm(lfCore.cmd, proxy ? proxy : v.picture.gpu_tex, before->full.get(), ep.pMVecs);
+        if (proxy) { auto b=Barrier(proxy,read,uav); lfCore.cmd->ResourceBarrier(1,&b); }
+    }
     FgCostMark(lfCore.cmd, "calm");
     // Direct HDR already restored the selected real frame to COPY_SOURCE.
     if (directHdr) g_up.in_real = false;
