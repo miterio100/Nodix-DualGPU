@@ -1,6 +1,14 @@
 #ifndef UPLIFT_COLOR_COMMON_HLSLI
 #define UPLIFT_COLOR_COMMON_HLSLI
 
+// FXC cs_5_0 lacks select(). Keep the independent RGB decisions, including
+// the finite-value fallback, without mixing unused NaNs into other channels.
+float3 NodixSelect3(bool3 mask, float3 yesValue, float3 noValue) {
+  return float3(mask.x ? yesValue.x : noValue.x,
+                mask.y ? yesValue.y : noValue.y,
+                mask.z ? yesValue.z : noValue.z);
+}
+
 // GPU twin of src/color/reference.cpp: same functions, same maths. tests/gpu/color_gpu_test.cpp
 // compares the two, so change both together.
 
@@ -72,13 +80,13 @@ float Luminance(float3 rgb) {
 
 float3 SrgbEncode(float3 rgb) {
   const float3 magnitude = abs(rgb);
-  const float3 encoded = select(magnitude <= 0.0031308f, 12.92f * magnitude, 1.055f * pow(magnitude, 1.f / 2.4f) - 0.055f);
+  const float3 encoded = NodixSelect3(magnitude <= 0.0031308f, 12.92f * magnitude, 1.055f * pow(magnitude, 1.f / 2.4f) - 0.055f);
   return float3(sign(rgb)) * encoded;
 }
 
 float3 SrgbDecode(float3 encoded) {
   const float3 magnitude = abs(encoded);
-  const float3 decoded = select(magnitude <= 0.04045f, magnitude / 12.92f, pow((magnitude + 0.055f) / 1.055f, 2.4f));
+  const float3 decoded = NodixSelect3(magnitude <= 0.04045f, magnitude / 12.92f, pow((magnitude + 0.055f) / 1.055f, 2.4f));
   return float3(sign(encoded)) * decoded;
 }
 
@@ -150,8 +158,8 @@ float3 QuantizeHalf(float3 value) {
   const float3 magnitude = abs(value);
   const float3 normal = asfloat(asuint(magnitude) & 0xFFFFE000u);
   const float3 subnormal = floor(magnitude * 16777216.f) / 16777216.f;
-  const float3 quantized = select(magnitude < 6.103515625e-5f, subnormal, min(normal, 65504.f));
-  return select(isfinite(value), asfloat(asuint(quantized) | (asuint(value) & 0x80000000u)), value);
+  const float3 quantized = NodixSelect3(magnitude < 6.103515625e-5f, subnormal, min(normal, 65504.f));
+  return NodixSelect3(isfinite(value), asfloat(asuint(quantized) | (asuint(value) & 0x80000000u)), value);
 #else
   return f16tof32(f32tof16(value));
 #endif
