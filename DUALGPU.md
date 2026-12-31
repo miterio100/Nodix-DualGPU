@@ -1,5 +1,28 @@
 # DualGPU 4090 + 5080 (experimental D3D12 fork)
 
+## Native HDR10 experiments
+
+Set the following Play keys under [NodixStartup] in OptiScaler.ini and restart Darner.
+No CMD is required. Use zero for every key for the baseline, one key at a time
+for the five individual runs, then all ones for the combined run.
+
+| Key | Effect of 1 |
+| --- | --- |
+| Play.NODIX_HDR_ASYNC | Submit separate HDR work without a CPU fence wait. |
+| Play.NODIX_HDR_RING | Rotate three intermediate HDR targets on the receiver queue. |
+| Play.NODIX_HDR_DESCRIPTOR_RING | Assign a cached descriptor page to each retired command allocator. |
+| Play.NODIX_HDR_BATCH_FG | Record HDR at the start of the FG list and use its submission. |
+| Play.NODIX_HDR_DIRECT_RESOLVE | Write into an available compatible DLSS-G real frame in place of copying. |
+
+Batch takes precedence over a separate HDR submit. Direct bypasses intermediate
+targets on eligible frames. The normal targets remain available for fallback.
+Without descriptor rotation, changing a live binding can still require a fence wait.
+Keep the same scene, NR settings and GPU assignment. Compare ten seconds after warmup.
+Check [HDR-sync] in engine.log for the flags and each 120-frame sample.
+cpuWaitMs and descriptorWaitMs are CPU milliseconds per composition, including
+earlier queued work. They do not measure shader execution. batched and direct
+count recorded paths. Use [Play] for source-to-present latency and real/output FPS.
+
 Base: NODIX OptiScaler 597ed2d. Use the included OptiScaler.ini with this build.
 No ReShade, NeuralBridge or separate worker process is required. The game must use
 the 4090. This profile expects one RTX 5080, preferably driving the monitor.

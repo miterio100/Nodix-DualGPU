@@ -2793,7 +2793,10 @@ static bool EnsureFg(Pipeline &v, DXGI_FORMAT format)
     for (auto &real : g_fg.reals)
     {
         real = std::make_shared<FgReal>();
-        real->full.attach(NewTexture(full_w, full_h, format, false));
+        const bool hdrUav = HdrFlags().direct && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        real->full.attach(NewTexture(full_w, full_h, format, hdrUav));
+        if (!real->full && hdrUav)
+            real->full.attach(NewTexture(full_w, full_h, format, false));
         if (scale < 1) real->low.attach(NewTexture(w, height, format, true));
         if (!real->full || (scale < 1 && !real->low)) return false;
     }
@@ -3189,7 +3192,7 @@ static void FgSplit()
     CmdOpen();
 }
 
-static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES state)
+static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES state, bool composeHdr)
 {
     if (!FgRequested()) { StopFgPresentation(); return false; }
     if (!EnsureFg(v, color->GetDesc().Format))
@@ -3585,7 +3588,28 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     if (!((asyncFg || resetBank) ? FgRetireBank() : FgCollect())) { g_fg.failed = true; CloseFgResources(); return false; }
     auto p = g_fg.params;
     if (p) p->Reset();
-    if (!CmdOpen()) { g_fg.failed = true; CloseFgResources(); return false; }
+    bool directHdr = false;
+    bool hdrListOpen = false;
+    if (composeHdr) {
+        const auto out = real->full->GetDesc();
+        const auto src = color->GetDesc();
+        // Only target the free real slot, never the previous temporal input.
+        directHdr = HdrFlags().direct && NgxSelected() && !rebuilt && !real->low &&
+            !MsmSelected() && (out.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+            out.Format == src.Format && out.Width == src.Width && out.Height == src.Height;
+        if (directHdr) {
+            color = real->full.get();
+            state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            ep.pBackbuffer = color;
+        }
+        hdrListOpen = HdrFlags().batch;
+        if (!HdrCompose(v, true, color, directHdr, hdrListOpen)) {
+            g_fg.failed = true;
+            CloseFgResources();
+            return false;
+        }
+    }
+    if (!hdrListOpen && !CmdOpen()) { g_fg.failed = true; CloseFgResources(); return false; }
     g_fg_cost.used = 0;
     FgCostMark(lfCore.cmd, "start");
     // A motion field of the engine's is put at rest where the captured picture
@@ -3593,9 +3617,9 @@ static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES 
     // cut or a pause there is no "before" to compare with.
     if (before && MotionGiven()) ep.pMVecs = FgStillCalm(lfCore.cmd, v.picture.gpu_tex, before->full.get(), ep.pMVecs);
     FgCostMark(lfCore.cmd, "calm");
-    // The picture into its place, and small beside it when frames in between
-    // are made smaller: that is what the generator is given.
-    {
+    // Direct HDR already restored the selected real frame to COPY_SOURCE.
+    if (directHdr) g_up.in_real = false;
+    else {
         D3D12_RESOURCE_BARRIER in[] = {
             Barrier(color, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
             Barrier(real->full.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};

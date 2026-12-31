@@ -4063,6 +4063,7 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
     FgCollect();
     CloseFgResources();
     CmdDrain();
+    HdrRelease(); // Discard cached views before the bridge textures are replaced.
     LumaStop();
     PipelineRelease(g_inproc_pipe);
 

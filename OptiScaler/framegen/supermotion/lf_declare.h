@@ -128,7 +128,7 @@ static void XeClose();
 static bool StopAsked();
 static unsigned FgExtraFrames();
 static void CloseFgResources();
-static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES state);
+static bool FgPresent(Pipeline &v, ID3D12Resource *color, D3D12_RESOURCE_STATES state, bool composeHdr = false);
 // A window scaled onto its whole screen (lf_window_fill.inl).
 static bool FillWanted();
 static bool Dlss5LinkOn();

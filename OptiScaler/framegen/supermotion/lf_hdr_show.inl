@@ -4,11 +4,39 @@
 static ID3D12RootSignature *hdr_root = nullptr;
 static ID3D12PipelineState *hdr_pso = nullptr;
 static ID3D12DescriptorHeap *hdr_heap = nullptr;
-static ID3D12Resource *hdr_target = nullptr;
+struct HdrOptions {
+    bool async, ring, descriptors, batch, direct;
+};
+static const HdrOptions& HdrFlags()
+{
+    static const HdrOptions flags{
+        DualFrameRelay::enabled("NODIX_HDR_ASYNC"),
+        DualFrameRelay::enabled("NODIX_HDR_RING"),
+        DualFrameRelay::enabled("NODIX_HDR_DESCRIPTOR_RING"),
+        DualFrameRelay::enabled("NODIX_HDR_BATCH_FG"),
+        DualFrameRelay::enabled("NODIX_HDR_DIRECT_RESOLVE")};
+    return flags;
+}
+static ID3D12Resource *hdr_targets[3]{};
+static unsigned hdr_next = 0;
+struct HdrViews {
+    ID3D12Resource *src, *proxy, *edited, *dst;
+};
+static HdrViews hdr_views[GpuCore::kRing]{};
+static int hdr_last_slot = -1;
+struct HdrStats {
+    unsigned frames, waits, batches, direct, rewrites;
+    double waitMs, viewWaitMs;
+};
+static HdrStats hdr_stats{};
 
 static void HdrRelease()
 {
-    if (hdr_target) { hdr_target->Release(); hdr_target = nullptr; }
+    for (auto& t : hdr_targets) { if (t) t->Release(); t = nullptr; }
+    for (auto& v : hdr_views) v = {};
+    hdr_next = 0;
+    hdr_last_slot = -1;
+    hdr_stats = {};
     if (hdr_heap) { hdr_heap->Release(); hdr_heap = nullptr; }
     if (hdr_pso) { hdr_pso->Release(); hdr_pso = nullptr; }
     if (hdr_root) { hdr_root->Release(); hdr_root = nullptr; }
@@ -47,10 +75,11 @@ static bool ShowFormatReady(bool hdr, bool pq)
 
 static bool HdrPipelineReady(UINT w, UINT height, DXGI_FORMAT format)
 {
-    if (hdr_target)
+    if (hdr_targets[0])
     {
-        const auto d = hdr_target->GetDesc();
+        const auto d = hdr_targets[0]->GetDesc();
         if (d.Width == w && d.Height == height && d.Format == format) return true;
+        if (lfCore.timeline_value && !AwaitMark(lfCore.timeline, lfCore.timeline_value, 30000)) return false;
     }
 
     HdrRelease();
@@ -78,17 +107,21 @@ static bool HdrPipelineReady(UINT w, UINT height, DXGI_FORMAT format)
     if (FAILED(lfCore.device->CreateComputePipelineState(&ps, IID_PPV_ARGS(&hdr_pso)))) return false;
     D3D12_DESCRIPTOR_HEAP_DESC heap = {};
     heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heap.NumDescriptors = 4;
+    heap.NumDescriptors = HdrFlags().descriptors ? 4 * GpuCore::kRing : 4;
     heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(lfCore.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&hdr_heap)))) return false;
-    hdr_target = NewTexture(w, height, format, true);
-    return hdr_target != nullptr;
+    const auto& f = HdrFlags();
+    for (unsigned i=0; i<(f.ring ? 3u : 1u); ++i) {
+        hdr_targets[i] = NewTexture(w, height, format, true);
+        if (!hdr_targets[i]) { HdrRelease(); return false; }
+    }
+    Trace("[HDR-sync] async=%d ring=%d descriptors=%d batch=%d direct=%d",
+          int(f.async),int(f.ring),int(f.descriptors),int(f.batch),int(f.direct));
+    return true;
 }
 
-static ID3D12Resource *HdrPrepareFrame(Pipeline &pipe, bool pq)
+static ID3D12Resource *HdrSelectTarget(Pipeline &pipe, bool pq)
 {
-    // rgba holds this frame's unedited network input, including when local SR ran.
-    const bool bypass = !lfHdr.apply_nr;
     const UINT w = pipe.stretched ? pipe.screen_w : pipe.work_w;
     const UINT height = pipe.stretched ? pipe.screen_h : pipe.work_h;
     if (!lfCap.bridge12 || !lfCap.has_frame) return nullptr;
@@ -97,27 +130,66 @@ static ID3D12Resource *HdrPrepareFrame(Pipeline &pipe, bool pq)
     { Trace("[hdr] source and output sizes differ - old HDR frame not shown"); return nullptr; }
     if (!HdrPipelineReady(w, height, pq ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT)) return nullptr;
 
+    // All writes and reads of these intermediates are on the ordered DIRECT queue.
+    // The presenter only sees FG's own copies, never the rotating intermediates.
+    return hdr_targets[HdrFlags().ring ? hdr_next++ % 3 : 0];
+}
+
+static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct, bool batch)
+{
+    const auto& f = HdrFlags();
+    const auto desc = dst->GetDesc();
+    const UINT w = UINT(desc.Width), height = desc.Height;
+    const bool bypass = !lfHdr.apply_nr;
+    const auto rest = direct ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COMMON;
+    if (!CmdOpen()) return false;
+    // CmdOpen retires the allocator's fence before its descriptor page is reused.
+    const int slot = lfCore.ring_slot;
+    const UINT page = f.descriptors ? UINT(slot) : 0;
+    auto& view = hdr_views[page];
     const UINT step_bytes = lfCore.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpu_at = hdr_heap->GetCPUDescriptorHandleForHeapStart();
+    cpu_at.ptr += SIZE_T(page) * 4 * step_bytes;
+    auto gpu_at = hdr_heap->GetGPUDescriptorHandleForHeapStart();
+    gpu_at.ptr += UINT64(page) * 4 * step_bytes;
 
     ID3D12Resource *inputs[] = {lfCap.bridge12, lfCap.rgba, pipe.picture.gpu_tex};
-    for (auto *input : inputs)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
-        srv.Format = input->GetDesc().Format;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        lfCore.device->CreateShaderResourceView(input, &srv, cpu_at);
-        cpu_at.ptr += step_bytes;
+    // Immutable views may be shared until the binding changes. Never cache a
+    // direct UAV because FG can recreate its history at the same address.
+    const bool synchronousTable = !f.descriptors && !batch && !f.async;
+    if (synchronousTable || direct || view.dst != dst || view.src != inputs[0] ||
+        view.proxy != inputs[1] || view.edited != inputs[2]) {
+        if (!f.descriptors && hdr_last_slot >= 0) {
+            const auto mark = lfCore.allocator_mark[hdr_last_slot];
+            if (mark && lfCore.timeline->GetCompletedValue() < mark) {
+                const double start = PhaseClock();
+                if (!AwaitMark(lfCore.timeline, mark, 30000)) {
+                    lfCore.cmd->Close();
+                    return false;
+                }
+                hdr_stats.viewWaitMs += PhaseClock() - start;
+            }
+        }
+        ++hdr_stats.rewrites;
+        view = {inputs[0], inputs[1], inputs[2], direct ? nullptr : dst};
+        for (auto *input : inputs)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+            srv.Format = input->GetDesc().Format;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1;
+            lfCore.device->CreateShaderResourceView(input, &srv, cpu_at);
+            cpu_at.ptr += step_bytes;
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav_view = {};
+        uav_view.Format = dst->GetDesc().Format;
+        uav_view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        lfCore.device->CreateUnorderedAccessView(dst, nullptr, &uav_view, cpu_at);
     }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav_view = {};
-    uav_view.Format = hdr_target->GetDesc().Format;
-    uav_view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    lfCore.device->CreateUnorderedAccessView(hdr_target, nullptr, &uav_view, cpu_at);
-    if (!CmdOpen()) return nullptr;
+    hdr_last_slot = slot;
     D3D12_RESOURCE_BARRIER barriers_in[] = {
-        Barrier(hdr_target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        Barrier(dst, rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
     auto proxyIn = Barrier(lfCap.rgba, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     lfCore.cmd->ResourceBarrier(2, barriers_in);
@@ -125,20 +197,38 @@ static ID3D12Resource *HdrPrepareFrame(Pipeline &pipe, bool pq)
     lfCore.cmd->SetDescriptorHeaps(1, &hdr_heap);
     lfCore.cmd->SetComputeRootSignature(hdr_root);
     lfCore.cmd->SetPipelineState(hdr_pso);
-    lfCore.cmd->SetComputeRootDescriptorTable(0, hdr_heap->GetGPUDescriptorHandleForHeapStart());
+    lfCore.cmd->SetComputeRootDescriptorTable(0, gpu_at);
     struct { float white; UINT bypass, split, hdr; } constants = {
         lfHdr.paper_white, bypass ? 1u : 0u, UINT_MAX,
         (lfHdr.keep ? 1u : 0u) | (pq ? 2u : 0u) | (lfHdr.native_pq ? 8u : 0u)};
     lfCore.cmd->SetComputeRoot32BitConstants(1, 4, &constants, 0);
     lfCore.cmd->Dispatch((w+7)/8, (height+7)/8, 1);
     D3D12_RESOURCE_BARRIER barriers_out[] = {
-        Barrier(hdr_target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+        Barrier(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest),
         Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)};
     auto proxyOut = Barrier(lfCap.rgba, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     lfCore.cmd->ResourceBarrier(1, &proxyOut);
     lfCore.cmd->ResourceBarrier(2, barriers_out);
-    if (!AwaitMark(lfCore.timeline, CmdSubmit(), 30000)) return nullptr;
-    return hdr_target;
+    // In batch mode FG closes and signals this list.
+    if (!batch) {
+        const UINT64 mark = CmdSubmit();
+        if (!mark) return false;
+        if (!f.async) {
+            const double start = PhaseClock();
+            if (!AwaitMark(lfCore.timeline, mark, 30000)) return false;
+            hdr_stats.waitMs += PhaseClock() - start;
+            ++hdr_stats.waits;
+        }
+    }
+    hdr_stats.direct += direct;
+    hdr_stats.batches += batch;
+    if (++hdr_stats.frames == 120) {
+        Trace("[HDR-sync] n=120 cpuWaitMs=%.3f waits=%u descriptorWaitMs=%.3f writes=%u batched=%u direct=%u",
+              hdr_stats.waitMs/120, hdr_stats.waits, hdr_stats.viewWaitMs/120,
+              hdr_stats.rewrites, hdr_stats.batches, hdr_stats.direct);
+        hdr_stats = {};
+    }
+    return true;
 }
 
 // DLSS MFG takes HDR10/PQ; without it the picture goes out as scRGB.
@@ -146,9 +236,14 @@ static bool ShowHdr(Pipeline &pipe)
 {
     const bool pq = lfHdr.keep && (lfHdr.native_pq || FgRequested());
     if (!ShowFormatReady(true, pq)) return false;
-    auto color = HdrPrepareFrame(pipe, pq);
+    auto color = HdrSelectTarget(pipe, pq);
     if (!color) return false;
-    if (FgRequested() && FgPresent(pipe, color, D3D12_RESOURCE_STATE_COMMON)) return true;
+    const bool fg = FgRequested();
+    const bool defer = fg && pq && (HdrFlags().batch || HdrFlags().direct);
+    if (!defer && !HdrCompose(pipe, pq, color, false, false)) return false;
+    if (fg && FgPresent(pipe, color, D3D12_RESOURCE_STATE_COMMON, defer)) return true;
+    // If FG failed, the intermediate may not have been composed yet.
+    if (defer && !HdrCompose(pipe, pq, color, false, false)) return false;
     winrt::com_ptr<ID3D12Resource> back_buffer;
     if (FAILED(ShowBackBuffer(IID_PPV_ARGS(back_buffer.put()))) || !CmdOpen()) return false;
     D3D12_RESOURCE_BARRIER before[] = {

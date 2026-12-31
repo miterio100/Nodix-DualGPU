@@ -18,5 +18,9 @@ int main(){
     if(!is("NODIX_ALLOCATOR_RING","6") || !is("NODIX_RECEIVER_COPY_QUEUE","1") ||
        !is("NODIX_TRIPLE_FG","1") || !is("NODIX_NR_MODEL","A") || !is("NODIX_NR_PASS2_Y","67") ||
        !is("NODIX_NR_PASS_TIMING","0")) return 2;
+    const char* hdrKeys[] = { "NODIX_HDR_ASYNC", "NODIX_HDR_RING", "NODIX_HDR_DESCRIPTOR_RING", "NODIX_HDR_BATCH_FG", "NODIX_HDR_DIRECT_RESOLVE" };
+    for (auto key : hdrKeys) {
+        if (!is(key,"0") || !NodixStartup::valid(key,"1") || NodixStartup::valid(key,"2")) return 3;
+    }
     return 0;
 }
