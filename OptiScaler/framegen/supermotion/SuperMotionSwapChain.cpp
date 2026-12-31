@@ -194,6 +194,7 @@ static NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, con
 #include "lf_bloom.inl"
 #include <dlssnr/DlssNr_CompatibilityRuntime.h>
 static void LoopBeat(); // (sm_loop.inl)
+static const SuperMotionNativeFrameData* dualPreSr=nullptr;
 static ID3D12Resource* dualNrMotion = nullptr;
 static unsigned g_inproc_real_count = 0;
 #include "lf_dlss5.inl"   // NODIX: the engine's DLSS 5 on the picture (DX9 bridge, no upscaler call there)
@@ -4370,6 +4371,7 @@ void SuperMotionSwapChain::SetNativeFrameData(const SuperMotionNativeFrameData& 
     std::lock_guard<std::mutex> lock(_nativeDataMutex);
     _nativeData = data;
     // Pin borrowed textures until transfer takes ownership in its retired slot.
+    _relayPreColor = data.preColor;
     _relayVelocity = data.relayMotion || data.relayBatch ? data.velocity : nullptr;
     _relayDepth = data.relayDepth || data.relayBatch ? data.depth : nullptr;
 }
@@ -4408,13 +4410,16 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         }
     }
     SuperMotionFG_Dx12::SyncOptionsFromConfig();
-    Microsoft::WRL::ComPtr<ID3D12Resource> borrowedVelocity, borrowedDepth;
+    Microsoft::WRL::ComPtr<ID3D12Resource> borrowedVelocity, borrowedDepth, borrowedPre;
 
     {
         std::lock_guard<std::mutex> lock(_nativeDataMutex);
         g_opti_frame = _nativeData;
         borrowedVelocity.Swap(_relayVelocity);
         borrowedDepth.Swap(_relayDepth);
+        borrowedPre.Swap(_relayPreColor);
+        _nativeData.preColor=nullptr;
+        if (LiveNr::current().localSr()!=3) g_opti_frame.preColor=nullptr;
         g_opti_raw_velocity = nullptr;   // (this frame's own: OptiGameVerify sets it again)
         _nativeData.valid = false;
     }
@@ -4817,11 +4822,14 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         g_dlss5_native = {};
         if (nativeFrame && g_native_copy != nullptr)
             g_dlss5_native = { g_native_copy, g_native_copy_w, g_native_copy_h, g_native_copy_format };
+        dualPreSr = _relay && g_opti_frame.valid && g_opti_frame.preColor && _relay->nrMotion &&
+                    g_dlss5_depth.tex && !g_dlss5_depth_refused ? &g_opti_frame : nullptr;
         dualNrMotion = _relay ? _relay->nrMotion : nullptr;
         if (profileRelay) dualSample.preNr = PhaseClock();
         const bool nrOk = Dlss5Run(g_inproc_pipe, restart, false, !generating);
         if (!nrOk && _relay) LiveNr::resetStatus();
         if (profileRelay) dualSample.postNr = PhaseClock();
+        dualPreSr=nullptr;
         dualNrMotion = nullptr;
         if (_relay && (g_inproc_real_count % 300 == 0 || (!nrOk && g_inproc_real_count % 60 == 0)))
             LOG_INFO("[DualGPU] 5080 Dlss5Run={} nativeMV={} FG requested={} failed={}",

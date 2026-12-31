@@ -5613,14 +5613,14 @@ static void DrawNodixDualSettings(Config* config)
         if (!config->DlssNrEnabled.value_or_default())
             ImGui::TextWrapped("Enable DLSS 5 to run NR. Frame generation stays under Super Motion control.");
         toggle("Set passes here (override launcher)",config->DualUseMenu);
-        int localSr=std::clamp(config->DualLocalSr.value_or_default(),0,2);
+        int localSr=std::clamp(config->DualLocalSr.value_or_default(),0,3);
         if (ImGui::Button("3 passes at 67% + local SR")) {
             config->DualUseMenu=true;
             config->DualPasses=3;
-            if (!localSr) config->DualLocalSr=localSr=1;
+            if (!localSr || localSr==3) config->DualLocalSr=localSr=1;
         }
-        const char* srModes[]={"Off (normal NR resolve)","DLSS SR local","DLSS SR + Residual"};
-        if (ImGui::Combo("5080 after NR",&localSr,srModes,3)) {
+        const char* srModes[]={"Off (normal NR resolve)","DLSS SR local","DLSS SR + Residual","Pre-SR input + local SR (experimental)"};
+        if (ImGui::Combo("5080 after NR",&localSr,srModes,4)) {
             config->DualLocalSr=localSr;
             if (localSr) config->DualUseMenu=true;
         }
@@ -5649,7 +5649,8 @@ static void DrawNodixDualSettings(Config* config)
         if (ImGui::SliderInt("Passes",&count,1,6,"%d",ImGuiSliderFlags_AlwaysClamp))
             config->DualPasses=count;
         const char* modes[]={"Manual per pass","SR input after pass 1","SR input on every pass"};
-        if (localSr) ImGui::TextWrapped("All NR passes run at 67%% on the 5080 before local SR.");
+        if (localSr==3) ImGui::TextWrapped("Native game input and jitter on 5080. Keeps the final 4090 RR frame for composition. Extra PCIe traffic. Falls back to 67%% + Residual without a matching input.");
+        else if (localSr) ImGui::TextWrapped("All NR passes run at 67%% on the 5080 before local SR.");
         else if (ImGui::Combo("Resolution",&resolution,modes,3)) config->DualResolution=resolution;
         const auto input=LiveNr::input.load();
         if (input) ImGui::TextDisabled("4090 SR/RR  %u x %u  ->  %u x %u",
@@ -5660,7 +5661,8 @@ static void DrawNodixDualSettings(Config* config)
             const bool follow=resolution==2 || (resolution==1 && i>0);
             ImGui::Text("Pass %d",i+1);
             ImGui::SameLine();
-            if (localSr) ImGui::TextDisabled("67%%");
+            if (localSr==3) ImGui::TextDisabled("Pre-SR");
+            else if (localSr) ImGui::TextDisabled("67%%");
             else if (follow) ImGui::TextDisabled("SR/RR input size");
             else {
                 int pct=std::clamp(sizes[i]->value_or_default(),25,100);

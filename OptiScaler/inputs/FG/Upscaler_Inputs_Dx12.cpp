@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <framegen/supermotion/NrLooks/Control.h>
 #include "Upscaler_Inputs_Dx12.h"
 #include "Upscaler_Inputs.h"
 #include <hudfix/Hudfix_Dx12.h>
@@ -182,6 +183,26 @@ void UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSD
         ID3D12Resource* paramDepth = nullptr;
         if (InParameters->Get(NVSDK_NGX_Parameter_Depth, &paramDepth) != NVSDK_NGX_Result_Success)
             InParameters->Get(NVSDK_NGX_Parameter_Depth, (void**) &paramDepth);
+
+        // Same FG index and NGX evaluation as the guide snapshots. Color is
+        // only valid here: never retain the game's resource until Present.
+        if (LiveNr::current().localSr()==3 && paramVelocity && paramDepth &&
+            (feature->GetUpscalerType()==Upscaler::DLSS || feature->GetUpscalerType()==Upscaler::DLSSD)) {
+            Dx12Resource color{};
+            color.cmdList=commandList;
+            color.width=feature->RenderWidth();
+            color.height=feature->RenderHeight();
+            color.state=static_cast<D3D12_RESOURCE_STATES>(Config::Instance()->ColorResourceBarrier.value_or(
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            if (InParameters->Get(NVSDK_NGX_Parameter_Color,&color.resource)!=NVSDK_NGX_Result_Success)
+                InParameters->Get(NVSDK_NGX_Parameter_Color,(void**)&color.resource);
+            UINT x=0,y=0;
+            InParameters->Get(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,&x);
+            InParameters->Get(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y,&y);
+            if (InParameters->Get(NVSDK_NGX_Parameter_Jitter_Offset_X,&jitterX)==NVSDK_NGX_Result_Success &&
+                InParameters->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y,&jitterY)==NVSDK_NGX_Result_Success)
+                fg->CapturePreSr(color,x,y,feature->IsHdr());
+        }
 
         bool paired = false;
         if (paramVelocity && paramDepth && !Config::Instance()->FGEnableDepthScale.value_or_default())

@@ -32,7 +32,7 @@ template<class C> inline Word snapshot(C* c) {
     if(c->DualUseMenu.value_or_default()) b|=8;
     b|=Word(std::clamp(c->DualLook.value_or_default(),0,2))<<4;
     b|=Word(std::clamp(c->DualResolution.value_or_default(),0,2))<<6;
-    b|=Word(std::clamp(c->DualLocalSr.value_or_default(),0,2))<<50;
+    b|=Word(std::clamp(c->DualLocalSr.value_or_default(),0,3))<<50;
     unsigned i=0;
     for(auto* v:{&c->DualPass1,&c->DualPass2,&c->DualPass3,&c->DualPass4,&c->DualPass5,&c->DualPass6}) {
         b|=Word(std::clamp(v->value_or_default(),25,100))<<(8+7*i);

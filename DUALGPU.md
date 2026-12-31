@@ -702,6 +702,28 @@ Zero activations can mean a path was already fast enough or ineligible. Compare
 real intervals, presentation latency, peak memory and output quality as well as
 the stage counters. A larger history may increase memory and in-flight work.
 
+## Experimental pre-SR colour on the receiver
+
+In the 5080 after NR selector choose Pre-SR input + local SR (experimental)
+and Apply now. Save Settings persists LocalSr=3. LocalSr=2 remains the
+67% residual control. The passes slider still applies. Test with three passes,
+model A, Upscaler FG input, Receiver COPY and guide planes enabled.
+
+The producer copies the active colour subrectangle at UpscaleStart before
+DLSS evaluates. It runs the game's original RR/SR unchanged. The extra
+footprint travels alongside the final image on the same copy fence. The
+receiver uses the input dimensions, the same frame's guide planes and
+jitter for local SR. Floating HDR colour is mapped to SDR for NR. The
+receiver adds a bounded, depth-guarded neural difference to the final
+RR frame before FG. This is approximate, especially around UI, highlights,
+occlusions and fine detail. It increases PCIe bytes per frame.
+
+Check [PreSR] producer, relay and matched=1, then [LocalSR] mode=3.
+Missing or mismatched input uses the existing 67% mode 2 when possible.
+Without usable guides or NGX the normal NR fallback applies. No stale
+pre-SR frame should be reused. Compare real FPS and presentation latency
+against mode 2 in the same scene.
+
 ## Experimental receiver DLSS SR
 
 In Super Motion > NODIX Dual GPU - NR & presentation, enable DLSS 5,

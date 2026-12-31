@@ -67,7 +67,7 @@ struct LocalSuperResolution {
         return true;
     }
 
-    void guides(ID3D12Resource* mv,ID3D12Resource* z,UINT zw,UINT zh,D3D12_RESOURCE_STATES state) {
+    void guides(ID3D12Resource* mv,ID3D12Resource* z,UINT zw,UINT zh,D3D12_RESOURCE_STATES state,const SuperMotionNativeFrameData* original) {
         constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         D3D12_RESOURCE_BARRIER b[3]={Barrier(depth,read,write),Barrier(motion,read,write)};
@@ -75,7 +75,13 @@ struct LocalSuperResolution {
         if (!(state & read)) b[n++]=Barrier(z,state,read);
         lfCore.cmd->ResourceBarrier(n,b);
         DispatchResize(z,zw,zh,depth,g.nw,g.nh,z->GetDesc().Format,DXGI_FORMAT_R32_FLOAT,1,1);
-        DispatchResize(mv,g.pic_w,g.pic_h,motion,g.nw,g.nh,DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R16G16_FLOAT,2,2);
+        if (original && original->velocity && original->velocityWidth==g.nw && original->velocityHeight==g.nh &&
+            original->velocity->GetDesc().Width>=g.nw && original->velocity->GetDesc().Height>=g.nh) {
+            DispatchResize(original->velocity,g.nw,g.nh,motion,g.nw,g.nh,original->velocity->GetDesc().Format,
+                           DXGI_FORMAT_R16G16_FLOAT,2,5,original->mvScaleX,original->mvScaleY);
+        } else {
+            DispatchResize(mv,g.pic_w,g.pic_h,motion,g.nw,g.nh,DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R16G16_FLOAT,2,2);
+        }
         for (UINT i=0;i<n;++i) std::swap(b[i].Transition.StateBefore,b[i].Transition.StateAfter);
         lfCore.cmd->ResourceBarrier(n,b);
     }
@@ -86,7 +92,9 @@ struct LocalSuperResolution {
         const auto now=GetTickCount64();
         const auto elapsed=last ? now-last : 17ULL;
         last=now;
-        auto* target=mode==2 ? g.raw : g.result;
+        auto* target=mode>=2 ? g.raw : g.result;
+        const float jx=mode==3 ? dualPreSr->jitterX : 0.f;
+        const float jy=mode==3 ? dualPreSr->jitterY : 0.f;
         p->Reset();
         p->Set(NVSDK_NGX_Parameter_Color,color);
         p->Set(NVSDK_NGX_Parameter_Output,target);
@@ -94,9 +102,9 @@ struct LocalSuperResolution {
         p->Set(NVSDK_NGX_Parameter_MotionVectors,motion);
         p->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,g.nw);
         p->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,g.nh);
-        // Already reconstructed by SR/RR. The receiver's downsample has a fixed grid.
-        p->Set(NVSDK_NGX_Parameter_Jitter_Offset_X,0.0f);
-        p->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y,0.0f);
+        // Only the original game samples carry temporal jitter.
+        p->Set(NVSDK_NGX_Parameter_Jitter_Offset_X,jx);
+        p->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y,jy);
         p->Set(NVSDK_NGX_Parameter_MV_Scale_X,1.0f);
         p->Set(NVSDK_NGX_Parameter_MV_Scale_Y,1.0f);
         p->Set(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec,std::clamp(float(elapsed),1.f,200.f));
@@ -111,10 +119,10 @@ struct LocalSuperResolution {
         sync.UAV.pResource=target;
         lfCore.cmd->ResourceBarrier(1,&sync);
         if (NVSDK_NGX_FAILED(result)) return reject("evaluate",result);
-        if (mode==2) {
+        if (mode>=2) {
             b=Barrier(target,write,read);
             lfCore.cmd->ResourceBarrier(1,&b);
-            ScaleResolve(0,g.source_copy,g.net_in,target,g.result,depth,g.nw,g.nh,true);
+            ScaleResolve(0,g.source_copy,g.net_in,target,g.result,depth,g.nw,g.nh,true,mode==3,jx,jy);
             b=Barrier(target,read,write);
             lfCore.cmd->ResourceBarrier(1,&b);
         }

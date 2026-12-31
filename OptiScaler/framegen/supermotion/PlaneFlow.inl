@@ -276,6 +276,41 @@
         if (lastReader) { s.source[1].Reset(); s.source[2].Reset(); }
         ++usedPlanes;
         const auto bytes=job->layout.prefix;
+        // The second colour footprint shares the final frame's upload, COPY
+        // fences and slot. No second queue signal, and no reuse of old inputs.
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT preFp{};
+        const auto finalBytes=colorBytes;
+        if (data.preColor) {
+            auto desc=data.preColor->GetDesc();
+            UINT64 extra=0;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT remote{};
+            game->GetCopyableFootprints(&desc,0,1,0,&preFp,nullptr,nullptr,&extra);
+            neural->GetCopyableFootprints(&desc,0,1,0,&remote,nullptr,nullptr,nullptr);
+            const auto old=s.preLocal ? s.preLocal->GetDesc() : D3D12_RESOURCE_DESC{};
+            const auto full=color.Footprint;
+            bool valid=extra && extra<=UINT64(512)*1024*1024 &&
+                preFp.Footprint.RowPitch==remote.Footprint.RowPitch &&
+                desc.Width<full.Width && desc.Height<full.Height &&
+                desc.Width==data.depthWidth && desc.Height==data.depthHeight;
+            if (valid && (old.Width!=desc.Width || old.Height!=desc.Height || old.Format!=desc.Format)) {
+                // consumed only includes transport. NR reads later on this queue.
+                if (s.preLocal && !drain(consumer)) return false;
+                D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+                Ptr<Texture> fresh;
+                valid=SUCCEEDED(neural->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&desc,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,nullptr,IID_PPV_ARGS(&fresh)));
+                if(valid) s.preLocal.Swap(fresh);
+            }
+            if (valid) {
+                preFp.Offset=colorBytes;
+                colorBytes+=(extra+511)&~UINT64(511);
+                s.preSource=data.preColor;
+                data.preColor=s.preLocal.Get();
+            } else {
+                data.preColor=nullptr;
+                if (usedPlanes%120==1) LOG_WARN("[PreSR] unmatched color={}x{} depth={}x{}",desc.Width,desc.Height,data.depthWidth,data.depthHeight);
+            }
+        }
         if (!reserve(s,colorBytes)) return false;
         if (s.planeSize<job->bytes) {
             if (!Wire4090::make(neural.Get(),s.guideIn,job->bytes) ||
@@ -323,6 +358,13 @@
         transition(out,tex.pResource,common,src);
         out->CopyTextureRegion(&buf,0,0,0,&tex,nullptr);
         transition(out,tex.pResource,src,common);
+        if (data.preColor) {
+            tex.pResource=s.preSource.Get();
+            buf.PlacedFootprint=preFp;
+            transition(out,tex.pResource,read,src);
+            out->CopyTextureRegion(&buf,0,0,0,&tex,nullptr);
+            transition(out,tex.pResource,src,read);
+        }
         s.copy.list->CopyBufferRegion(s.buffer[0].Get(),0,s.packed.Get(),0,head);
         if(cut) {
             s.sendTail.list->CopyBufferRegion(s.tail.buffer[0].Get(),0,s.packed.Get(),cut,colorBytes-cut);
@@ -355,6 +397,12 @@
             transition(list,to,D3D12_RESOURCE_STATE_COPY_DEST,rest);
         };
         readPlane(in,receiver?s.colorIn.Get():s.buffer[1].Get(),s.local[0].Get(),color,common);
+        if (data.preColor) {
+            readPlane(in,receiver?s.colorIn.Get():s.buffer[1].Get(),s.preLocal.Get(),preFp,read);
+            if (usedPlanes%120==1)
+                LOG_INFO("[PreSR] relay frame={} bytes={} jitter=({}, {}) receiverCOPY={}",
+                         data.frameId,colorBytes-finalBytes,data.jitterX,data.jitterY,bool(receiver));
+        }
         s.decodeTime.start(neural.Get(),consumer,decode);
         if (batchTransitions) {
             D3D12_RESOURCE_BARRIER b[2]{};

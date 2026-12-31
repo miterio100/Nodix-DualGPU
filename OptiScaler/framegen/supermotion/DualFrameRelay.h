@@ -123,6 +123,7 @@ class DualFrameRelay
         Ptr<Texture> copyTicks;
         bool hadConversion=false;
         Ptr<Texture> local[Channels], source[Channels];
+        Ptr<Texture> preSource, preLocal;
         UINT64 mark = 0;
     } slots[8];
     unsigned historyCount=Count, previousSlot=0;
@@ -782,6 +783,8 @@ public:
         // s.mark is retired on both adapters. Collect exactly once, even
         // across transitions between the loading screen and plane transport.
         if (!prepareTiming(s,producer)) return false;
+        s.preSource.Reset();
+        if (!(data.planeFlow && planes)) data.preColor=nullptr;
         if (data.planeFlow && planes) {
             if (!sendPlanes(s,data,consumer,fp[0],fp[1].Offset)) return false;
         } else {

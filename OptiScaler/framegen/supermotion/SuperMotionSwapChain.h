@@ -8,6 +8,8 @@
 
 struct SuperMotionNativeFrameData
 {
+    ID3D12Resource* preColor = nullptr;
+    bool preHdr = false;
     bool relayMotion = false, relayDepth = false, relayBatch = false;
     UINT64 planeTicket=0;
     bool planeFlow=false;
@@ -104,7 +106,7 @@ class SuperMotionSwapChain final : public IDXGISwapChain4
     ULONG _refCount = 1;
     bool _engineReady = false;
 
-    Microsoft::WRL::ComPtr<ID3D12Resource> _relayVelocity, _relayDepth;
+    Microsoft::WRL::ComPtr<ID3D12Resource> _relayVelocity, _relayDepth, _relayPreColor;
     std::mutex _nativeDataMutex;
     SuperMotionNativeFrameData _nativeData {};
 

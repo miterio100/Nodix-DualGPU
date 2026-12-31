@@ -641,6 +641,7 @@ bool SuperMotionFG_Dx12::Present()
 
     if (_proxy != nullptr)
     {
+        Microsoft::WRL::ComPtr<ID3D12Resource> holdPre;
         SuperMotionNativeFrameData nativeData {};
         nativeData.valid = true;
         nativeData.frameId = _fgFramePresentId;
@@ -660,6 +661,13 @@ bool SuperMotionFG_Dx12::Present()
         {
             std::shared_lock<std::shared_mutex> lock(_resourceMutex[fIndex]);
 
+            const auto& pre=_pre[fIndex];
+            if (dispatchIndex>=0 && pre.valid && pre.frame==willDispatchFrame &&
+                std::isfinite(nativeData.jitterX) && std::isfinite(nativeData.jitterY)) {
+                holdPre=pre.color;
+                nativeData.preColor=holdPre.Get();
+                nativeData.preHdr=pre.hdr;
+            }
             nativeData.planeTicket = _planeTickets[fIndex];
             if (IsResourceReady(FG_ResourceType::Velocity, fIndex))
             {
@@ -736,6 +744,8 @@ bool SuperMotionFG_Dx12::Present()
         if (!_uiCommandListResetted[fIndex] && !_scCommandListResetted[fIndex] &&
             !nativeData.hudless && !nativeData.ui && nativeData.velocity && nativeData.depth)
             _proxy->PlanRelayCapture(nativeData, _gameCommandQueue);
+        if (!nativeData.planeFlow || !nativeData.ownedGuides || nativeData.isJitteredMV)
+            nativeData.preColor=nullptr;
         if (nativeData.relayMotion || nativeData.relayBatch) _lastVelSlot = -1;
         if (nativeData.relayDepth || nativeData.relayBatch) _lastDepthSlot = -1;
 
@@ -924,6 +934,64 @@ bool SuperMotionFG_Dx12::Present()
     SubmitSCCommandList(fIndex);
 
     return _isActive;
+}
+
+void SuperMotionFG_Dx12::CapturePreSr(Dx12Resource color, UINT x, UINT y, bool hdr)
+{
+    const int index=GetIndex();
+    if (index<0 || index>=BUFFER_COUNT || !_device || !_proxy || !_proxy->HasGuidePlanes()) return;
+    std::unique_lock<std::shared_mutex> lock(_resourceMutex[index]);
+    auto& slot=_pre[index];
+    slot.valid=false;
+    auto* cmd=color.cmdList;
+    if (!cmd || !color.resource || !Config::Instance()->DualGpu5080.value_or_default() ||
+        (cmd->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT && cmd->GetType()!=D3D12_COMMAND_LIST_TYPE_COMPUTE))
+        return;
+    auto d=color.resource->GetDesc();
+    const auto w=UINT(color.width), h=color.height;
+    if (d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize!=1 ||
+        d.SampleDesc.Count!=1 || w<64 || h<64 || w!=color.width || ((w|h)&1u)!=0 ||
+        x>d.Width || y>d.Height || w>d.Width-x || h>d.Height-y) return;
+    switch (d.Format) {
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: d.Format=DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: d.Format=DXGI_FORMAT_R8G8B8A8_UNORM; break;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM: break;
+    default:
+        static unsigned unsupported=0;
+        if (++unsupported%300==1) LOG_WARN("[PreSR] unsupported input format {}",UINT(d.Format));
+        return;
+    }
+    d.Width=w; d.Height=h; d.MipLevels=1; d.Alignment=0;
+    d.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN; d.Flags=D3D12_RESOURCE_FLAG_NONE;
+    const auto old=slot.color ? slot.color->GetDesc() : D3D12_RESOURCE_DESC{};
+    constexpr auto read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (old.Width!=w || old.Height!=h || old.Format!=d.Format) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        Microsoft::WRL::ComPtr<ID3D12Resource> fresh;
+        if (FAILED(_device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,read,nullptr,IID_PPV_ARGS(&fresh)))) return;
+        auto* retired=slot.color.Detach();
+        DeferredRelease::Release(retired);
+        slot.color.Swap(fresh);
+        LOG_INFO("[PreSR] producer slot={} input={}x{} format={} HDR={}",index,w,h,UINT(d.Format),hdr);
+    }
+    D3D12_RESOURCE_BARRIER b[2]{};
+    b[0].Transition={slot.color.Get(),0,read,D3D12_RESOURCE_STATE_COPY_DEST};
+    UINT count=1;
+    if (!(color.state & D3D12_RESOURCE_STATE_COPY_SOURCE))
+        b[count++].Transition={color.resource,0,color.state,D3D12_RESOURCE_STATE_COPY_SOURCE};
+    cmd->ResourceBarrier(count,b);
+    D3D12_TEXTURE_COPY_LOCATION dst{},src{};
+    dst.Type=src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.pResource=slot.color.Get(); src.pResource=color.resource;
+    D3D12_BOX box{x,y,0,x+w,y+h,1};
+    cmd->CopyTextureRegion(&dst,0,0,0,&src,&box);
+    for(UINT i=0;i<count;++i) std::swap(b[i].Transition.StateBefore,b[i].Transition.StateAfter);
+    cmd->ResourceBarrier(count,b);
+    slot.frame=FrameCount();
+    slot.hdr=hdr;
+    slot.valid=true;
 }
 
 // Called before NGX evaluation, while both ValidNow inputs are still valid.
