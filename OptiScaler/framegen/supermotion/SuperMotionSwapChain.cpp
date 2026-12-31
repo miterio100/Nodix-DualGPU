@@ -3827,7 +3827,7 @@ SuperMotionSwapChain::SuperMotionSwapChain(IDXGISwapChain1* real, ID3D12Device* 
 
 SuperMotionSwapChain::~SuperMotionSwapChain()
 {
-    if (_relay) { _relay->detachPlanes(); LiveNr::resetStatus(); LiveNr::input=0; LiveNr::applied=0; LiveNr::pending=0; }
+    if (_relay) { _relay->detachPlanes(); LiveNr::resetStatus(); LiveNr::postSharpness=0; LiveNr::effectiveSharpness=-1; LiveNr::input=0; LiveNr::applied=0; LiveNr::pending=0; }
     DrainAllQueues();
     ShutdownSuperMotionEngine();
     delete _relay;
@@ -4399,7 +4399,10 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     if (_relay) {
         const auto previous=LiveNr::applied.load();
         auto next=LiveNr::consume();
-        if (!previous && !next) next=LiveNr::snapshot(Config::Instance());
+        if (!previous) {
+            LiveNr::postSharpness=std::clamp(Config::Instance()->DualPostSharpness.value_or_default(),0,100);
+            if (!next) next=LiveNr::snapshot(Config::Instance());
+        }
         if (next) {
             const LiveNr::Settings chosen{next};
             // HDR and FG can still reference the NR output after its own fence.

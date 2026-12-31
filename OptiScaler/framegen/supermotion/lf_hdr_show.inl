@@ -158,6 +158,8 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
     // CmdOpen retires the allocator's fence before its descriptor page is reused.
     const int slot = lfCore.ring_slot;
     const bool linearLook=!bypass && lfHdr.linearLook;
+    // Bits 8..15 use the existing output constants. No extra list or fence.
+    const int sharp=linearLook ? std::clamp(LiveNr::postSharpness.load(),0,100) : -1;
     const bool paged=HdrPagedViews() || linearLook;
     const UINT page = paged ? UINT(slot)+1 : 0;
     auto& view = hdr_views[page];
@@ -224,9 +226,12 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
     lfCore.cmd->SetComputeRootDescriptorTable(0, gpu_at);
     struct { float white; UINT bypass, split, hdr; } constants = {
         lfHdr.paper_white, bypass ? 1u : 0u, UINT_MAX,
-        (lfHdr.keep ? 1u : 0u) | (pq ? 2u : 0u) | (lfHdr.native_pq ? 8u : 0u) | (fused ? 16u : 0u) | (linearLook ? 32u : 0u)};
+        (lfHdr.keep ? 1u : 0u) | (pq ? 2u : 0u) | (lfHdr.native_pq ? 8u : 0u) | (fused ? 16u : 0u) | (linearLook ? 32u : 0u) |
+        (sharp>0 ? UINT(sharp)<<8 : 0u)};
     lfCore.cmd->SetComputeRoot32BitConstants(1, 4, &constants, 0);
     lfCore.cmd->Dispatch((w+7)/8, (height+7)/8, 1);
+    if (LiveNr::effectiveSharpness.exchange(sharp)!=sharp)
+        Trace("[HDR-sharp] postNR=%d linear=%d adapter=%08X",sharp,int(linearLook),unsigned(lfCore.device->GetAdapterLuid().LowPart));
     if (borrowed) { auto b=Barrier(borrowed,read,write); lfCore.cmd->ResourceBarrier(1,&b); }
     if (fused) {
         D3D12_RESOURCE_BARRIER sync{};

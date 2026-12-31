@@ -5635,6 +5635,16 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
             config->DualLocalSr=localSr;
             if (localSr) config->DualUseMenu=true;
         }
+        int postSharp=std::clamp(config->DualPostSharpness.value_or_default(),0,100);
+        if (ImGui::SliderInt("Post-NR Sharpness (5080)",&postSharp,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp)) {
+            config->DualPostSharpness=postSharp;
+            LiveNr::postSharpness=postSharp;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Linear HDR after NR and local SR, before FG. 0 disables. Independent of Upscaling sharpness.");
+        const int effectiveSharp=LiveNr::effectiveSharpness.load();
+        if (effectiveSharp<0) ImGui::TextDisabled("Sharpness waiting for HDR scene composition");
+        else ImGui::TextDisabled("Last HDR frame: %d%% sharpness",effectiveSharp);
         const auto runningSr=LiveNr::activeLocal.load();
         if (runningSr) ImGui::Text("Last receiver evaluation: %s",srModes[runningSr]);
         else if (localSr) ImGui::TextWrapped("Local SR inactive or waiting for depth and motion. Check [LocalSR] in the log.");

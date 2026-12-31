@@ -78,6 +78,33 @@ RWTexture2D<float4> resolvedPic : register(u1);
 RWTexture2D<float4> target : register(u0);
 cbuffer Output : register(b0) { float white; uint untouched; uint divider; uint displayMode; };
 
+// netAfter is the fully composed linear scRGB scene on the receiver.
+// Use one gain for RGB to retain chromaticity and signed wide-gamut values.
+float PostLuma(float3 rgb)
+{
+    return max(0.0, dot(rgb, float3(.2126,.7152,.0722)));
+}
+float3 PostSharpen(float3 rgb, int2 p, int2 hi, float strength)
+{
+    float y=PostLuma(rgb);
+    float4 n;
+    n.x=PostLuma(netAfter.Load(int3(max(p-int2(1,0),0),0)).rgb);
+    n.y=PostLuma(netAfter.Load(int3(min(p+int2(1,0),hi),0)).rgb);
+    n.z=PostLuma(netAfter.Load(int3(max(p-int2(0,1),0),0)).rgb);
+    n.w=PostLuma(netAfter.Load(int3(min(p+int2(0,1),hi),0)).rgb);
+    float lo=min(min(n.x,n.y),min(n.z,n.w));
+    float top=max(max(n.x,n.y),max(n.z,n.w));
+    float paper=max(white,1e-3);
+    float contrast=(max(y,top)-min(y,lo))/max(max(y,top),.01*paper);
+    float weight=smoothstep(.004,.04,contrast)*(1-.85*smoothstep(.45,.95,contrast));
+    weight*=smoothstep(.002,.025,y/paper)*(1-.8*smoothstep(2,8,y/paper));
+    float delta=(y-dot(n,float4(.25,.25,.25,.25)))*strength*weight;
+    // Bound halos without clipping HDR to diffuse white or crushing blacks.
+    float cap=min(.12*y,.18*(max(y,top)-min(y,lo)));
+    float gain=1+clamp(delta,-cap,cap)/max(y,1e-5);
+    return isfinite(gain) ? clamp(rgb*gain,-65504,65504) : rgb;
+}
+
 float3 ToPq(float3 rgb709)
 {
     float3 rgb2020 = mul(float3x3(.627404, .329283, .043313,
@@ -95,6 +122,9 @@ void CSMain(uint3 cell : SV_DispatchThreadID)
     if (cell.x >= w || cell.y >= h) return;
     if ((displayMode & 32) != 0) {
         float3 scene=netAfter.Load(int3(cell.xy,0)).rgb;
+        uint sharpPct=(displayMode>>8)&255u;
+        [branch] if (sharpPct!=0)
+            scene=PostSharpen(scene,int2(cell.xy),int2(w,h)-1,sharpPct*.01);
         target[cell.xy]=float4((displayMode & 2) ? ToPq(scene) : scene,1);
         return;
     }

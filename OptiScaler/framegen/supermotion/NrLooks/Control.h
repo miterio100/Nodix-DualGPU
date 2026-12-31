@@ -10,6 +10,8 @@
 namespace LiveNr {
 using Word = std::uint64_t;
 inline std::atomic<Word> pending{0}, applied{0}, input{0};
+// Independent of NR history. Slider edits must not flush the relay.
+inline std::atomic<int> postSharpness{0}, effectiveSharpness{-1};
 inline std::atomic<unsigned> activeCurve{0}, rejectedCurve{0};
 inline std::atomic<Word> quietUntil{0};
 inline Word nowMs() {

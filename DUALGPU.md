@@ -11,7 +11,7 @@ Native HDR10 stays on the existing transfer path. The receiver encodes a bounded
 directly from PQ, keeps NR color targets in RGBA16_FLOAT and reconstructs edits on the original HDR scene.
 This does not imply linear HDR support inside the neural network. The FG motion check retains its proxy.
 Pre-SR mode, Edit Cache and non-native inputs use the standard path. Check NR input and [NR-FP16]
-in the log for the effective path. On rejection, change the profile to retry. Default is off.
+in the log for the effective path. On rejection, change the profile to retry. The packaged INI enables GITC FP16. PostSharpness defaults to 25 percent on the receiver in the linear HDR path after NR and local SR, before FG. Set it to 0 to disable.
 
 ## Async HDR transfer and composition profiles
 

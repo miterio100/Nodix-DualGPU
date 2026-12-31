@@ -474,6 +474,7 @@ class Config
     CustomOptional<int> DualLook { 0 }, DualResolution { 0 }, DualLocalSr { 0 };
     CustomOptional<bool> DualFp16 { false };
     CustomOptional<int> DualCurve { 1 };
+    CustomOptional<int> DualPostSharpness { 25 };
 
     // Manual white-point divisor for the HDR-to-model encode.
     CustomOptional<float> DlssNrWhitePointScale { 1.0f };
