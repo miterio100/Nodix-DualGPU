@@ -702,6 +702,15 @@ Zero activations can mean a path was already fast enough or ineligible. Compare
 real intervals, presentation latency, peak memory and output quality as well as
 the stage counters. A larger history may increase memory and in-flight work.
 
+## Direct Darner launch
+
+Launch Darner normally with the DLL and OptiScaler.ini in native. DualGPU
+Enabled=true reads NodixStartup Play.* once at startup. NodixDiagnostics
+Enabled=true selects Debug.* overrides for that launch and remains enabled
+until changed back. Explicit environment overrides take precedence for tests.
+Check [StartupINI] in engine.log. Restart to apply startup changes.
+The optional CMD launchers remain compatible with the older DLL.
+
 ## Play profile
 
 Place both CMDs beside darner.exe. Jugar-NODIX.cmd runs model A, receiver COPY,

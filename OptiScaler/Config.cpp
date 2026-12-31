@@ -8,6 +8,7 @@
 #include <misc/IdentifyGpu.h>
 
 #include <SimpleIni.h>
+#include "NodixStartup.h"
 
 static CSimpleIniA ini;
 
@@ -264,6 +265,10 @@ bool Config::Reload(std::filesystem::path iniPath)
         // SuperMotion
         {
             DualGpu5080.set_from_config(readBool("DualGPU", "Enabled"));
+            if (DualGpu5080.value_or_default()) {
+                static std::once_flag startup;
+                std::call_once(startup, [] { NodixStartup::result=NodixStartup::load(ini); });
+            }
             SM_Enabled.set_from_config(readBool("SuperMotion", "Enabled"));
             SM_Engine.set_from_config(readInt("SuperMotion", "Engine"));
             SM_Multiplier.set_from_config(readInt("SuperMotion", "Multiplier"));

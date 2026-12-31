@@ -1,0 +1,22 @@
+#include "../OptiScaler/NodixStartup.h"
+struct Profile {
+    mutable char text[128]{};
+    bool GetBoolValue(const char*,const char*,bool) const { return false; }
+    const char* GetValue(const char* group,const char* field,const char*) const {
+        GetPrivateProfileStringA(group,field,"missing",text,sizeof(text),".\\OptiScaler.ini");
+        return strcmp(text,"missing") ? text : nullptr;
+    }
+};
+int main(){
+    SetEnvironmentVariableA("NODIX_ALLOCATOR_RING","6");
+    auto result=NodixStartup::load(Profile{});
+    if(result.rejected || result.applied<80 || result.detail) return 1;
+    auto is=[](const char* k,const char* expected){
+        char v[16]{};
+        return GetEnvironmentVariableA(k,v,sizeof(v)) && !strcmp(v,expected);
+    };
+    if(!is("NODIX_ALLOCATOR_RING","6") || !is("NODIX_RECEIVER_COPY_QUEUE","1") ||
+       !is("NODIX_TRIPLE_FG","1") || !is("NODIX_NR_MODEL","A") || !is("NODIX_NR_PASS2_Y","67") ||
+       !is("NODIX_NR_PASS_TIMING","0")) return 2;
+    return 0;
+}

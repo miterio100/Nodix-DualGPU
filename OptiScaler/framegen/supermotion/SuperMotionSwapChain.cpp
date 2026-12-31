@@ -3,6 +3,7 @@
 #include "DualFrameRelay.h"
 #include "NrLooks/Control.h"
 #include "PlayLog.h"
+#include "../../NodixStartup.h"
 #include <vit/NodixVit.h>
 void InstallPlaneSubmissionHook(ID3D12Device* device);
 #include "SuperMotionFG_Dx12.h"
@@ -3981,6 +3982,10 @@ bool SuperMotionSwapChain::EnsureSuperMotionEngine(UINT width, UINT height, DXGI
     if (lfCore.device != _engineDevice)
     {
         TraceOpen();
+        const auto startupIni=NodixStartup::result;
+        Trace("[StartupINI] applied=%u inherited=%u rejected=%u diagnostics=%d receiverCopy=%d tripleFG=%d",
+              startupIni.applied,startupIni.inherited,startupIni.rejected,int(startupIni.detail),
+              int(DualFrameRelay::enabled("NODIX_RECEIVER_COPY_QUEUE")),int(DualFrameRelay::enabled("NODIX_TRIPLE_FG")));
         const auto srcId=_device->GetAdapterLuid(), dstId=_engineDevice->GetAdapterLuid();
         Trace("[Play] build=%s pid=%lu render=%08X:%08X receiver=%08X:%08X resolution=%ux%u diagnostics=%d",
               __DATE__ " " __TIME__,GetCurrentProcessId(),unsigned(srcId.HighPart),srcId.LowPart,

@@ -95,6 +95,8 @@ jobs:
           pace-check.exe || exit /b 1
           cl /std:c++20 /utf-8 /EHsc tests\play_log.cpp /Fe:play-check.exe || exit /b 1
           play-check.exe || exit /b 1
+          cl /std:c++20 /utf-8 /EHsc tests\startup_ini.cpp /Fe:startup-check.exe || exit /b 1
+          startup-check.exe || exit /b 1
       - name: Compile Release x64
         shell: cmd
         run: msbuild OptiScaler.sln /m:2 /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:PostBuildEventUseInBuild=false /v:minimal
