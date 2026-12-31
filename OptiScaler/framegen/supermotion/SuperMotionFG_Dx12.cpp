@@ -1,5 +1,6 @@
 #include "pch.h"
-#include "Early5080.h"
+#include <proxies/D3D12_Proxy.h>
+#include <proxies/Dxgi_Proxy.h>
 #include "NodixDualProfile.h"
 #include "SuperMotionFG_Dx12.h"
 #include <Config.h>
@@ -481,8 +482,6 @@ bool SuperMotionFG_Dx12::CreateSwapchain1Internal(IDXGIFactory* factory, ID3D12C
             }
             if (!secondary && wcsstr(d.Description,L"RTX 5080"))
             {
-                secondary=Dual5080::take(d.AdapterLuid);
-                if (secondary) continue;
                 auto create = D3d12Proxy::D3D12CreateDevice_();
                 if (create)
                 {
