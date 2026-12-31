@@ -5639,6 +5639,12 @@ static void DrawNodixDualSettings(Config* config)
         toggle("Batch barriers##dual", config->DualBatchBarriers);
         toggle("Adaptive PCIe##dual", config->DualAdaptivePcie);
         toggle("Independent guide retirement##dual", config->DualIndependentSlots);
+        ImGui::SeparatorText("Guide ring and NR passes");
+        toggle("Adaptive guide ring 4-8##dual", config->DualGitcMotionRing);
+        toggle("Group equal NR passes##dual", config->DualGitcGroupPasses);
+        toggle("Share NR scratch##dual", config->DualGitcReuseScratch);
+        toggle("Retire on last reader##dual", config->DualGitcLastReader);
+        toggle("Batch NR transitions##dual", config->DualGitcStateBatch);
         ImGui::TextWrapped("Launcher flags for individual experiments take priority over these checkboxes.");
     }
 }

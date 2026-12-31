@@ -460,6 +460,11 @@ class Config
     CustomOptional<bool> DualBatchBarriers { false };
     CustomOptional<bool> DualAdaptivePcie { false };
     CustomOptional<bool> DualIndependentSlots { false };
+    CustomOptional<bool> DualGitcMotionRing { false };
+    CustomOptional<bool> DualGitcGroupPasses { false };
+    CustomOptional<bool> DualGitcReuseScratch { false };
+    CustomOptional<bool> DualGitcLastReader { false };
+    CustomOptional<bool> DualGitcStateBatch { false };
     CustomOptional<bool> DualUseMenu { false };
     CustomOptional<int> DualPasses { 3 };
     CustomOptional<int> DualPass1 { 100 };

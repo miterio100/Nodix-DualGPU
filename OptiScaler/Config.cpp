@@ -492,6 +492,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             DualBatchBarriers.set_from_config(readBool("NodixDual", "BatchBarriers"));
             DualAdaptivePcie.set_from_config(readBool("NodixDual", "AdaptivePcie"));
             DualIndependentSlots.set_from_config(readBool("NodixDual", "IndependentSlots"));
+            DualGitcMotionRing.set_from_config(readBool("NodixDual", "GitcMotionRing"));
+            DualGitcGroupPasses.set_from_config(readBool("NodixDual", "GitcGroupPasses"));
+            DualGitcReuseScratch.set_from_config(readBool("NodixDual", "GitcReuseScratch"));
+            DualGitcLastReader.set_from_config(readBool("NodixDual", "GitcLastReader"));
+            DualGitcStateBatch.set_from_config(readBool("NodixDual", "GitcStateBatch"));
             DualUseMenu.set_from_config(readBool("NodixDual", "UseMenu"));
             DualPasses.set_from_config(readInt("NodixDual", "Passes"));
             DualPass1.set_from_config(readInt("NodixDual", "Pass1"));
@@ -2014,6 +2019,11 @@ bool Config::SaveIni()
         ini.SetValue("NodixDual", "BatchBarriers", GetBoolValue(Instance()->DualBatchBarriers.value_for_config()).c_str());
         ini.SetValue("NodixDual", "AdaptivePcie", GetBoolValue(Instance()->DualAdaptivePcie.value_for_config()).c_str());
         ini.SetValue("NodixDual", "IndependentSlots", GetBoolValue(Instance()->DualIndependentSlots.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "GitcMotionRing", GetBoolValue(Instance()->DualGitcMotionRing.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "GitcGroupPasses", GetBoolValue(Instance()->DualGitcGroupPasses.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "GitcReuseScratch", GetBoolValue(Instance()->DualGitcReuseScratch.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "GitcLastReader", GetBoolValue(Instance()->DualGitcLastReader.value_for_config()).c_str());
+        ini.SetValue("NodixDual", "GitcStateBatch", GetBoolValue(Instance()->DualGitcStateBatch.value_for_config()).c_str());
         ini.SetValue("NodixDual", "UseMenu", GetBoolValue(Instance()->DualUseMenu.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Passes", GetIntValue(Instance()->DualPasses.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Pass1", GetIntValue(Instance()->DualPass1.value_for_config()).c_str());

@@ -44,10 +44,19 @@ param(
     [string[]]$PcieProfile,
     [ValidateSet("Base","Paired","Selective","Barriers","Adaptive","Slots","All")]
     [string[]]$InputProfile,
+    [ValidateSet("Base","Ring","Group","Scratch","Timeline","States","All")]
+    [string[]]$GitcProfile,
     [switch]$GpuDiagnostics,
     [switch]$Preview
 )
 $ErrorActionPreference = "Stop"
+if ($GitcProfile) {
+    if ($InputProfile -or $PcieProfile) { throw "Use GitcProfile alone." }
+    if ($GitcProfile.Count -gt 1 -and ($GitcProfile -contains "Base" -or $GitcProfile -contains "All")) {
+        throw "Use Base or All alone."
+    }
+    $InputProfile=@("Base")
+}
 if ($InputProfile) {
     if ($PcieProfile) { throw "Select InputProfile or PcieProfile separately." }
     if ($InputProfile.Count -gt 1 -and ($InputProfile -contains "Base" -or $InputProfile -contains "All")) {
@@ -301,6 +310,10 @@ if ($PcieProfile) {
     $inputs=@{Paired="PAIRED_CAPTURE"; Selective="SELECTIVE_COPY"; Barriers="BATCH_BARRIERS"; Adaptive="ADAPTIVE_PCIE"; Slots="INDEPENDENT_SLOTS"}
     foreach ($key in $inputs.Keys) {
         $start.EnvironmentVariables["NODIX_$($inputs[$key])"]=[string][int]($InputProfile -contains "All" -or $InputProfile -contains $key)
+    }
+    $gitc=@{Ring="MOTION_RING"; Group="GROUP_PASSES"; Scratch="REUSE_SCRATCH"; Timeline="LAST_READER"; States="STATE_BATCH"}
+    foreach ($key in $gitc.Keys) {
+        $start.EnvironmentVariables["NODIX_GITC_$($gitc[$key])"]=[string][int]($GitcProfile -contains "All" -or $GitcProfile -contains $key)
     }
     $start.EnvironmentVariables["NODIX_TRANSFER_OVERLAP"]="1"
     $start.EnvironmentVariables["NODIX_PROFILE_COPY"]="1"

@@ -763,8 +763,20 @@ struct NrSpare
         source = MakeTex(g.pic_w, g.pic_h, fmt, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         result = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         raw = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (g.created_passes > 1)
-            scratch = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (g.created_passes > 1) {
+            // Only the private ping-pong scratch is consumed entirely on the
+            // NR DIRECT queue. It is returned to UAV before the next use.
+            // Keep independent references for bank teardown and rotation.
+            if (DualStartup().reuseScratch && g.scratch && g.nw==g.pic_w && g.nh==g.pic_h &&
+                g.scratch->GetDesc().Format==fmt) {
+                scratch=g.scratch;
+                scratch->AddRef();
+                Trace("[GITC] shared scratch %ux%u savedBytes=%llu",g.pic_w,g.pic_h,
+                      (unsigned long long)g.pic_w*g.pic_h*4);
+            } else {
+                scratch = MakeTex(g.pic_w, g.pic_h, fmt, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+        }
         if (!source || !result || !raw || (g.created_passes > 1 && !scratch) ||
             NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&params)) || !params)
         {
@@ -2505,6 +2517,25 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             const auto b=Barrier(resource,read ? uav : srv,read ? srv : uav);
             lfCore.cmd->ResourceBarrier(1,&b);
         };
+        const bool grouped=DualStartup().groupPasses && passes==3 && scaled->fused;
+        const bool batchStates=DualStartup().stateBatch;
+        static unsigned groups=0, savedCalls=0, scaledFrames=0;
+        // Every resource below was individually transitioned to SRV before
+        // the resolve. No actor reads the group after this point.
+        auto restore=[&](ID3D12Resource* ref, ID3D12Resource* mid, ID3D12Resource* last) {
+            if (!batchStates) {
+                change(ref,false);
+                if (mid) change(mid,false);
+                if (last) change(last,false);
+                change(nr_result,false);
+                return;
+            }
+            D3D12_RESOURCE_BARRIER back[4]{};
+            UINT n=0;
+            for (auto* tex : {ref,mid,last,nr_result}) if (tex) back[n++]=Barrier(tex,srv,uav);
+            lfCore.cmd->ResourceBarrier(n,back);
+            savedCalls+=n-1;
+        };
         // Equal dimensions allow one downsample and one residual resolve
         // for the two refinements. Keep the first native result as anchor.
         for (UINT i=0;i<passes-1;++i) {
@@ -2521,15 +2552,21 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             auto* params=dlss5::g.params;
             params->Set("DLSSNR.Color",input);
             params->Set("DLSSNR.Output",output);
-            params->Set("DLSSNR.ColorSubrectWidth",size.w);
-            params->Set("DLSSNR.ColorSubrectHeight",size.h);
-            params->Set("DLSSNR.OutputSubrectWidth",size.w);
-            params->Set("DLSSNR.OutputSubrectHeight",size.h);
-            // Guide textures remain native. Motion is in native pixels.
-            params->Set("DLSSNR.MVecScaleX",float(size.w)/float(nw));
-            params->Set("DLSSNR.MVecScaleY",float(size.h)/float(nh));
-            params->Set("DLSSNR.LocalToneStrength",0.f);
-            params->Set("DLSSNR.Reset",(resetHistory || scaled->reset) ? 1u : 0u);
+            // Reuse only invariant fields within the same command list,
+            // parameters object and frame. Rebind both textures on every pass.
+            if (!grouped || !chained) {
+                params->Set("DLSSNR.ColorSubrectWidth",size.w);
+                params->Set("DLSSNR.ColorSubrectHeight",size.h);
+                params->Set("DLSSNR.OutputSubrectWidth",size.w);
+                params->Set("DLSSNR.OutputSubrectHeight",size.h);
+                // Guide textures remain native. Motion is in native pixels.
+                params->Set("DLSSNR.MVecScaleX",float(size.w)/float(nw));
+                params->Set("DLSSNR.MVecScaleY",float(size.h)/float(nh));
+                params->Set("DLSSNR.LocalToneStrength",0.f);
+                params->Set("DLSSNR.Reset",(resetHistory || scaled->reset) ? 1u : 0u);
+            } else {
+                ++groups;
+            }
             NVSDK_NGX_Result extra=NVSDK_NGX_Result_Fail;
             if (timing) dlss5::nrTimer.stamp(2*i+2);
             if (!evaluatePass(scaled->handles[i],&extra)) {
@@ -2539,9 +2576,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             }
             if (NVSDK_NGX_FAILED(extra)) {
                 Trace("[NR-scale] pass %u failed 0x%08X; native on next frame",i+2,unsigned(extra));
-                change(input,false);
-                if (chained) change(scaled->inputs[0],false);
-                change(nr_result,false);
+                restore(chained ? scaled->inputs[0] : input,chained ? input : nullptr,nullptr);
                 scaled->failed=true;
                 break;
             }
@@ -2552,11 +2587,12 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             auto* reference=chained ? scaled->inputs[0] : input;
             dlss5::ScaleResolve(i,nr_result,reference,output,otherTarget,depth_tex,
                 g_dlss5_depth.w,g_dlss5_depth.h);
-            change(reference,false);
-            if (chained) change(input,false);
-            change(output,false);
-            change(nr_result,false);
+            restore(reference,chained ? input : nullptr,output);
             std::swap(nr_result,otherTarget);
+        }
+        if (++scaledFrames==120) {
+            Trace("[GITC] scaled=120 grouped=%u parameterWritesSaved=%u barrierCallsSaved=%u",groups,groups*8,savedCalls);
+            scaledFrames=groups=savedCalls=0;
         }
         scaled->reset=acceptedPasses!=passes;
     }

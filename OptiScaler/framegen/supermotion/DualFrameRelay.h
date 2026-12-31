@@ -124,7 +124,25 @@ class DualFrameRelay
         bool hadConversion=false;
         Ptr<Texture> local[Channels], source[Channels];
         UINT64 mark = 0;
-    } slots[Count];
+    } slots[8];
+    unsigned historyCount=Count, previousSlot=0;
+    // Pick by submission mark instead of seq % capacity. Modulo changes
+    // at growth can select the previous picture as the write target.
+    unsigned historySlot() {
+        if (!growGuides || !planes) return unsigned(seq%Count);
+        unsigned oldest=0;
+        for (unsigned i=1;i<historyCount;++i)
+            if (slots[i].mark<slots[oldest].mark) oldest=i;
+        if (historyCount==4 && slots[oldest].mark) {
+            const UINT64 done=consumed->GetCompletedValue();
+            if (done!=UINT64_MAX && done<slots[oldest].mark) {
+                historyCount=8;
+                LOG_INFO("[NodixDual] relay history 4->8 seq={} oldest={} completed={}",seq,slots[oldest].mark,done);
+                return 4;
+            }
+        }
+        return oldest;
+    }
     Ptr<ID3D12Device> game, neural;
     Ptr<ID3D12Fence> ready, opened, consumed;
     UINT64 seq = 0;
@@ -655,6 +673,8 @@ public:
     {
         previousEnd=0;
         for (auto& slot : slots) slot = Slot{};
+        historyCount=growGuides && planes ? 4u : Count;
+        previousSlot=0;
         nrMotion=nullptr;
         hadDepth=hadVelocity=false;
     }
@@ -669,8 +689,9 @@ public:
         if (broken) return false;
         broken=true;
         lastError=E_FAIL;
-        Slot& s=slots[seq%Count];
-        Slot& prev=slots[(seq+Count-1)%Count];
+        const unsigned slotIndex=historySlot();
+        Slot& s=slots[slotIndex];
+        Slot& prev=slots[previousSlot];
         // Completion on the receiver implies the game list completed too. CPU
         // waits only on ring exhaustion. Local textures remain queue-ordered.
         const UINT64 expectedConsumed = s.mark;
@@ -678,18 +699,18 @@ public:
         const double slotWaitStart = traceClock();
         if (!complete(consumed.Get(),s.mark,lastError)) {
             LOG_ERROR("[DualGPU][stage] slot-retire failed seq={} slot={} fence={} completed={} hr=0x{:08X}",
-                      seq, unsigned(seq % Count), expectedConsumed, completedBeforeReuse, (UINT)lastError);
+                      seq, slotIndex, expectedConsumed, completedBeforeReuse, (UINT)lastError);
             return false;
         }
         const double slotWaitMs = (traceClock() - slotWaitStart) * 1000.0;
         if (slotWaitMs >= 0.25) {
             LOG_INFO("[DualGPU][stage] slot-retire seq={} slot={} waitCpuMs={:.3f} fence={} completedBefore={} completedAfter={}",
-                     seq, unsigned(seq % Count), slotWaitMs, expectedConsumed, completedBeforeReuse,
+                     seq, slotIndex, slotWaitMs, expectedConsumed, completedBeforeReuse,
                      consumed ? consumed->GetCompletedValue() : 0);
         }
         readPlanes(s);
         if(s.traced){
-            LOG_INFO("[stage] frame={} slot={} consumed={} waitMs={} pack4090={} color4090={} guides5080={} color5080={} decode5080={}",s.mark,unsigned(seq%Count),completedBeforeReuse,slotWaitMs,s.packTime.read(),s.uploadTime.read(),s.guideTime.read(),s.colorTime.read(),s.decodeTime.read());
+            LOG_INFO("[stage] frame={} slot={} consumed={} waitMs={} pack4090={} color4090={} guides5080={} color5080={} decode5080={}",s.mark,slotIndex,completedBeforeReuse,slotWaitMs,s.packTime.read(),s.uploadTime.read(),s.guideTime.read(),s.colorTime.read(),s.decodeTime.read());
             s.traced=false;
         }
         if (!data.valid) data={};
@@ -948,7 +969,7 @@ public:
         const double queueHandoffMs = (traceClock() - submitStart) * 1000.0;
         if (queueHandoffMs >= 0.25) {
             LOG_INFO("[DualGPU][stage] handoff-submit seq={} slot={} cpuMs={:.3f} producerQ={} senderQ={} consumerQ={} ready={} opened={}",
-                     seq, unsigned((seq - 1) % Count), queueHandoffMs, (void*)producer, (void*)sender,
+                     seq, slotIndex, queueHandoffMs, (void*)producer, (void*)sender,
                      (void*)consumer, ready->GetCompletedValue(), opened->GetCompletedValue());
         }
         s.receive.run(consumer);
@@ -965,6 +986,7 @@ public:
             return a.Width==b.Width && a.Height==b.Height && a.Format==b.Format ? prev.local[i].Get() : nullptr;
         };
         data.velocityBefore=history(1,hadVelocity); data.depthBefore=history(2,hadDepth);
+        previousSlot=slotIndex;
         hadVelocity=data.velocity!=nullptr; hadDepth=data.depth!=nullptr;
         if (seq==1 || seq%300==0)
             LOG_INFO("[DualGPU] producer frame={} directMV={} packedDepth={} batch={} layoutCache={} timing={}",

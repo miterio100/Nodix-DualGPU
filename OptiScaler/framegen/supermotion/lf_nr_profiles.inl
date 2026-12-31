@@ -55,7 +55,9 @@ static ScaleProfile* SelectScaleProfile(UINT w,UINT h) {
     p.release();
     currentScaleProfile=&p;
     p.width=w; p.height=h;
-    p.fused=!two && cfg.overlap && NrScalePlan::Same(dims[0],dims[1]);
+    // A resolution group is independent of the frame-bank scheduling policy.
+    // The two handles keep their own temporal histories.
+    p.fused=!two && (cfg.overlap || DualStartup().groupPasses) && NrScalePlan::Same(dims[0],dims[1]);
     p.failed=true;
     for (UINT i=0;i<(first==100 ? 2u : 3u);++i) {
         if (two && i==1) continue;

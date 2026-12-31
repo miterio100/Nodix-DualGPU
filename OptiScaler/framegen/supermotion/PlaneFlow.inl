@@ -5,7 +5,9 @@
         Wire4090::Frame layout;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[2]{};
         UINT64 ticket=0, upload=0, retired=0, bytes=0;
-    } exports[Count+1];
+    } exports[8]; // Only metadata until stage() actually uses an entry.
+    bool growGuides=false, lastReader=false;
+    unsigned inputReleases=0, earlyReclaims=0, highWater=0;
     unsigned exportCount=Count;
     bool adaptivePcie=false, stripeActive=false, batchTransitions=false;
     double dmaAverage=0;
@@ -64,7 +66,11 @@
         const auto& cfg=DualStartup();
         advance=enabled("NODIX_EARLY_AUX_DMA") || cfg.earlyGuide;
         releaseEarly=enabled("NODIX_EARLY_SLOT_RELEASE") || cfg.independent;
-        if (cfg.independent) exportCount=Count+1;
+        growGuides=cfg.motionRing;
+        lastReader=cfg.lastReader;
+        if (cfg.independent || growGuides) exportCount=4;
+        // No change to local motion history or presentation queue depth.
+        releaseEarly |= lastReader;
         batchTransitions=cfg.barriers;
         splitPlanes=enabled("NODIX_SPLIT_PLANE_FENCE");
         decodeEarly=enabled("NODIX_EARLY_GUIDE_DECODE");
@@ -108,6 +114,9 @@
         if (chunkColor) splitPlanes=true;
         LOG_INFO("[NodixDual] directGuide={} fused={} early={} chunks={} schedule={} timing={}",
                  textureMV,fusedGuides,advance,chunkColor,paceUploads,timing);
+        LOG_INFO("[NodixDual] GITC ring={} group={} scratch={} timeline={} states={} slots={}",
+                 growGuides,cfg.groupPasses,cfg.reuseScratch,lastReader,cfg.stateBatch,exportCount);
+        if (growGuides) historyCount=4;
         directZ=planes=true;
         LOG_INFO("[DualGPU] guide path early={} receiverCOPY={} release={} split={} decode={}",
                  advance,copy,releaseEarly,splitPlanes,decodeEarly);
@@ -211,12 +220,32 @@
     PlaneExport* available() {
         auto a=planeDone->GetCompletedValue(), b=retirement()->GetCompletedValue();
         if (a==UINT64_MAX || b==UINT64_MAX) return nullptr;
+        // Source textures are read by DIRECT pack only. Keep a pending early
+        // ticket intact until Present has matched it to the correct frame.
+        const UINT64 packed=lastReader ? packedPlanes->GetCompletedValue() : 0;
+        if (packed==UINT64_MAX) return nullptr;
         PlaneExport* best=nullptr;
+        unsigned busy=0;
         for (unsigned i=0;i<exportCount;++i) {
             auto& j=exports[i];
-            if (j.upload<=a && j.retired<=b && (!best || best->upload>j.upload)) best=&j;
+            if (lastReader && j.retired && j.upload<=packed && j.gpu.source[1]) {
+                j.gpu.source[1].Reset();
+                j.gpu.source[2].Reset();
+                ++inputReleases;
+            }
+            if (j.upload>a || j.retired>b) { ++busy; continue; }
+            if (!best || best->upload>j.upload) best=&j;
         }
-        if (best==&exports[Count]) ++extraSlots;
+        highWater=(std::max)(busy,highWater);
+        if (!best && growGuides && exportCount==4) {
+            // Grow once on actual pressure. Populate slots lazily, in order.
+            exportCount=8;
+            best=&exports[4];
+            LOG_INFO("[NodixDual] guide ring 4->8 upload={} packed={} copied={} retired={}",
+                     uploadId,packed,a,b);
+        }
+        if (best && best>=&exports[Count]) ++extraSlots;
+        if (lastReader && best && best->retired && best->retired>consumed->GetCompletedValue()) ++earlyReclaims;
         return best;
     }
     void ahead(Texture* mv,Texture* z,UINT64 ticket) {
@@ -242,6 +271,9 @@
             }
             if (!stage(*job,data.velocity,data.depth,0)) return false;
         }
+        // stage() owns both sources through packedPlanes. The host slot
+        // otherwise pins them through the entire consumer fence as well.
+        if (lastReader) { s.source[1].Reset(); s.source[2].Reset(); }
         ++usedPlanes;
         const auto bytes=job->layout.prefix;
         if (!reserve(s,colorBytes)) return false;
@@ -409,6 +441,8 @@
         if (RELAY_FAILED(consumer->Signal(consumed.Get(),seq))) return false;
         s.mark=seq;
         if (usedPlanes%120==1) {
+            LOG_INFO("[NodixDual] guideSlots={} historySlots={} peakBusy={} inputReleases={} reusedBeforeConsume={} slotStalls={}",
+                     exportCount,historyCount,highWater,inputReleases,earlyReclaims,slotStalls);
             LOG_INFO("[NodixDual] dmaEWMA={} samples={} striped={} extraSlotUses={} slotStalls={} batchBarriers={}",
                      dmaAverage,dmaSamples,striped,extraSlots,slotStalls,batchTransitions);
             LOG_INFO("[NodixDual] plane frame={} colour={} head={} guideBytes={} creditWaits={} earlyHits={} directHits={} fusedHits={}",

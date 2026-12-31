@@ -679,3 +679,30 @@ timestamps, not shader occupancy or input-to-display latency. Missing or
 ambiguous samples are counted separately. lastTrackedPSO is a process-local
 identifier when the extended state hook is active, zero otherwise. It does
 not label individual draws. Compare all profiles with the same tracing settings.
+
+## Guide history and NR pass experiments
+
+These are NODIX implementations inspired by the motion ring, chain and lifetime
+policies in https://github.com/ghostinthecamera/GITC-Uplift . They require
+neither ReShade nor Uplift. No older motion vector is substituted for a missing
+one. The render adapter keeps SR/RR and the receiver keeps NR/FG.
+
+Use Test-DualGPU.ps1 -Executable <path> -GitcProfile Base -Preview and select
+Base, Ring, Group, Scratch, Timeline, States or All. Remove -Preview to launch.
+Use the same INI, scene and warmup for each profile. The script disables the
+two previous experiment groups and retains Transfer Overlap, Receiver COPY,
+model A and three 100/70/70 passes. Keep UseMenu=false for scripted runs.
+For manual runs use the five checkboxes under Guide ring and NR passes or
+the following [NodixDual] keys. Restart after changing them.
+
+| Profile | INI key | Environment override | What to verify |
+|---|---|---|---|
+| Ring | GitcMotionRing | NODIX_GITC_MOTION_RING | Guide exports and relay history start at 4 each. Each grows separately to 8 on pressure. GPU allocations are lazy. Check guideSlots, historySlots and slotStalls. No change to the presenter target. |
+| Group | GitcGroupPasses | NODIX_GITC_GROUP_PASSES | Equal-size refinements share one resize and resolve, even without async scaling. Where already fused, save eight shared NGX setters. Both feature calls still run. Check grouped and partialFrames. |
+| Scratch | GitcReuseScratch | NODIX_GITC_REUSE_SCRATCH | Share the private full-size ping-pong scratch on the ordered NR queue. Parameters, timers and outputs remain banked. savedBytes excludes alignment. |
+| Timeline | GitcLastReader | NODIX_GITC_LAST_READER | Drop source references after pack completion and ticket matching. Reuse the export only after upload and receiver download. Check inputReleases and reusedBeforeConsume. |
+| States | GitcStateBatch | NODIX_GITC_STATE_BATCH | Group independent SRV-to-UAV restores after resolve or a failed refinement. Check barrierCallsSaved. No assumption about state surviving NGX. |
+
+Zero activations can mean a path was already fast enough or ineligible. Compare
+real intervals, presentation latency, peak memory and output quality as well as
+the stage counters. A larger history may increase memory and in-flight work.
