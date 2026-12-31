@@ -1,5 +1,26 @@
 # DualGPU 4090 + 5080 (experimental D3D12 fork)
 
+## GITC Photorealistic (INI only, off by default)
+
+Set Photorealistic=true under [GITC] in OptiScaler.ini before launching. Keep
+model A, native HDR10, UseMenu=true, Fp16=true, Curve=1, Look=2 and Edit Cache off.
+The preset uses the existing receiver path. It leaves resolution, pass count,
+SR, FG and adapter selection alone. Check [GITC-photo] active=1 and [NR-FP16]
+accepted counts together. Changing the look or losing FP16 bypasses the preset.
+
+Intensity1 through Intensity6 set NGX intensity per evaluation (0-100).
+Zero strength still schedules that pass. The preset overrides the base GITC
+tone, colour, detail and tonal band sliders while active. Exposure, split
+preview and post-NR sharpness remain separate.
+
+FaceProtection uses NR auto masking, skin structure and an approximate warm
+skin chroma guard. It can also soften similarly coloured objects. It does not
+perform the extra face-mask inference from Uplift. LocalContrast uses two
+edge-weighted radii. HighlightRollOff compresses light above diffuse white.
+Bloom, Vignette and Grain are original receiver effects, not ReShade FX files.
+These six controls accept percentages. Grain is fixed in screen space.
+The package defaults to three 67% passes with local SR and residual.
+
 ## Optional FP16 multipass on the receiver
 
 Under Dual GPU, enable menu control and FP16 multipass on RTX 5080. Select NR input curve and save settings.

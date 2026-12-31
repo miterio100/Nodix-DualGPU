@@ -475,6 +475,20 @@ class Config
     CustomOptional<bool> DualFp16 { false };
     CustomOptional<int> DualCurve { 1 };
     CustomOptional<int> DualPostSharpness { 25 };
+    // Startup only. Excluded from the live NR menu.
+    CustomOptional<bool> GitcPhotorealistic { false };
+    CustomOptional<int> PhotoIntensity1 { 100 };
+    CustomOptional<int> PhotoIntensity2 { 85 };
+    CustomOptional<int> PhotoIntensity3 { 70 };
+    CustomOptional<int> PhotoIntensity4 { 60 };
+    CustomOptional<int> PhotoIntensity5 { 50 };
+    CustomOptional<int> PhotoIntensity6 { 40 };
+    CustomOptional<int> PhotoFaceProtection { 75 };
+    CustomOptional<int> PhotoLocalContrast { 30 };
+    CustomOptional<int> PhotoHighlightRollOff { 45 };
+    CustomOptional<int> PhotoBloom { 10 };
+    CustomOptional<int> PhotoVignette { 8 };
+    CustomOptional<int> PhotoGrain { 2 };
 
     // Manual white-point divisor for the HDR-to-model encode.
     CustomOptional<float> DlssNrWhitePointScale { 1.0f };

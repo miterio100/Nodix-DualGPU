@@ -2359,9 +2359,14 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     else {
         LiveNr::hdrActive=false; LiveNr::samplesReady=0; LiveNr::previewActive=0;
     }
+    const auto& photoCfg=dlss5::PhotoProfile();
+    const bool photo=photoCfg.enabled && preset==0 && curve==1 && lookMode==2 && applyLook;
+    if (photoCfg.enabled && (reset || g_inproc_real_count%300==0))
+        Trace("[GITC-photo] active=%d preset=%u curve=%u look=%u passes=%u intensities=%.2f/%.2f/%.2f",int(photo),preset,curve,lookMode,passes,
+              photoCfg.intensity[0],photoCfg.intensity[1],photoCfg.intensity[2]);
     const bool tune=live.menu() && LiveNr::overrideNr.load();
     const float refine=tune ? LiveNr::refinement.load()*.01f : 0.f;
-    const float raw_intensity = std::clamp(tune ? LiveNr::intensity.load() : smOpt.dlss5_intensity.load(), 0, 300) / 100.0f;
+    const float raw_intensity = photo ? photoCfg.intensity[0] : std::clamp(tune ? LiveNr::intensity.load() : smOpt.dlss5_intensity.load(), 0, 300) / 100.0f;
     const float net_intensity = std::min(raw_intensity, 1.0f);
     const float detail_gain   = std::clamp(raw_intensity, 1.0f, 3.0f);
     const float denoise       = std::clamp(smOpt.dlss5_denoise.load() / 100.0f, 0.0f, 1.0f);
@@ -2488,7 +2493,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     dlss5::g.params->Set("DLSSNR.Intensity", net_intensity);
     dlss5::g.params->Set("DLSSNR.LocalToneStrength", std::clamp(tune ? LiveNr::localTone.load() : smOpt.dlss5_tone.load(), 0, 200) / 100.0f);
     dlss5::g.params->Set("DLSSNR.LocalStructureStrength", std::clamp(tune ? LiveNr::structure.load() : smOpt.dlss5_structure.load(), 0, 200) / 100.0f);
-    dlss5::g.params->Set("DLSSNR.SkinStructureStrength", std::clamp(tune ? LiveNr::skin.load() : smOpt.dlss5_skin.load(), -100, 250) / 100.0f);
+    dlss5::g.params->Set("DLSSNR.SkinStructureStrength", photo ? 1.f-photoCfg.skin : std::clamp(tune ? LiveNr::skin.load() : smOpt.dlss5_skin.load(), -100, 250) / 100.0f);
     dlss5::g.params->Set("DLSSNR.UseAutoMask",1u);
     dlss5::g.params->Set("DLSSNR.Style", static_cast<unsigned>(std::clamp(smOpt.dlss5_style.load(), 0, 2)));
     dlss5::g.params->Set("DLSSNR.UICorrection", 1u);
@@ -2705,6 +2710,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             }
             NVSDK_NGX_Result extra=NVSDK_NGX_Result_Fail;
             if (timing) dlss5::nrTimer.stamp(2*i+2);
+            if (photo) dlss5::g.params->Set("DLSSNR.Intensity",photoCfg.intensity[i+1]);
             if (!evaluatePass(scaled->handles[i],&extra)) {
                 rejectHalf();
                 scaled->failed=true;
@@ -2746,6 +2752,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
             dlss5::g.params->Set("DLSSNR.LocalToneStrength", refine);
             NVSDK_NGX_Result extra_res = NVSDK_NGX_Result_Fail;
             if (timing) dlss5::nrTimer.stamp(2*i+2);
+            if (photo) dlss5::g.params->Set("DLSSNR.Intensity",photoCfg.intensity[i+1]);
             if (!evaluatePass(dlss5::g.extras[i], &extra_res))
             {
                 rejectHalf();
@@ -3028,7 +3035,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     else
         dlss5::g.finish_hist_valid = false;
 
-    auto* displayResult=applyLook ? dlss5::nrLook.compose(lookMode,reset) : dlss5::g.result;
+    auto* displayResult=applyLook ? dlss5::nrLook.compose(lookMode,reset,photo) : dlss5::g.result;
     const bool borrowOutput=hdrLocal && sr_done && (directOutput || fuse);
     if (!borrowOutput && !curve) {
     D3D12_RESOURCE_BARRIER copy_in[] = {

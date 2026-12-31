@@ -4,6 +4,33 @@
 #include "compose.generated.h"
 #include "probe.generated.h"
 
+// INI-only configuration is immutable until the next process launch.
+struct PhotoSettings {
+    bool enabled;
+    float intensity[6];
+    float skin,contrast,roll,bloom,vignette,grain;
+};
+static const PhotoSettings& PhotoProfile() {
+    static const PhotoSettings profile=[] {
+        auto* cfg=Config::Instance();
+        auto pct=[](int v){ return std::clamp(v,0,100)*.01f; };
+        return PhotoSettings{cfg->GitcPhotorealistic.value_or_default(),
+            {pct(cfg->PhotoIntensity1.value_or_default()),
+             pct(cfg->PhotoIntensity2.value_or_default()),
+             pct(cfg->PhotoIntensity3.value_or_default()),
+             pct(cfg->PhotoIntensity4.value_or_default()),
+             pct(cfg->PhotoIntensity5.value_or_default()),
+             pct(cfg->PhotoIntensity6.value_or_default())},
+            pct(cfg->PhotoFaceProtection.value_or_default()),
+            pct(cfg->PhotoLocalContrast.value_or_default()),
+            pct(cfg->PhotoHighlightRollOff.value_or_default()),
+            pct(cfg->PhotoBloom.value_or_default()),
+            pct(cfg->PhotoVignette.value_or_default()),
+            pct(cfg->PhotoGrain.value_or_default())};
+    }();
+    return profile;
+}
+
 struct NrLook {
     ID3D12Resource *out=nullptr, *exposure=nullptr;
     ID3D12RootSignature* root=nullptr;
@@ -44,7 +71,7 @@ struct NrLook {
             args[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             args[0].DescriptorTable={2,ranges};
             args[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            args[1].Constants={0,0,32};
+            args[1].Constants={0,0,40};
             D3D12_ROOT_SIGNATURE_DESC rs{2,args,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
             Microsoft::WRL::ComPtr<ID3DBlob> blob;
             D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,54*GpuCore::kRing,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
@@ -97,16 +124,16 @@ struct NrLook {
         cmd->SetComputeRootSignature(root);
         cmd->SetComputeRootDescriptorTable(0,gpu);
         cmd->SetPipelineState(look);
-        UINT args[32]={w,h,99,1};
+        UINT args[40]={w,h,99,1};
         args[31]=curve;
-        cmd->SetComputeRoot32BitConstants(1,32,args,0);
+        cmd->SetComputeRoot32BitConstants(1,40,args,0);
         cmd->SetComputeRoot32BitConstants(1,1,&lfHdr.paper_white,9);
         cmd->Dispatch((w+7)/8,(h+7)/8,1);
         for(auto& b:barriers) std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
         cmd->ResourceBarrier(2,barriers);
     }
 
-    ID3D12Resource* compose(UINT mode,bool reset) {
+    ID3D12Resource* compose(UINT mode,bool reset,bool photo) {
         const bool native=lfHdr.native_pq && lfHdr.keep && lfCap.bridge12 &&
             lfCap.bridge12->GetDesc().Width==w && lfCap.bridge12->GetDesc().Height==h;
         if (native && !sceneOut)
@@ -172,6 +199,7 @@ struct NrLook {
             float highlights,shadows,divider,reserved;
             UINT pw,ph,pass,pad3;
             float halo,brighten,darken,hue,chroma,low,mid,high,up,down,limit; UINT curve;
+            float photographic,skin,contrast,roll,bloom,vignette,grain,padding;
         } shape{w,h,mode,UINT(hdr),
                 LiveNr::strength.load()*.01f,LiveNr::colour.load()*.01f,
                 LiveNr::detail.load()*.01f,LiveNr::tone.load()*.01f,
@@ -182,8 +210,18 @@ struct NrLook {
                 LiveNr::halo.load()*.01f,LiveNr::brighten.load()*.01f,LiveNr::darken.load()*.01f,LiveNr::hue.load()*.01f,
                 LiveNr::saturation.load()*.01f,LiveNr::lowBand.load()*.01f,LiveNr::midBand.load()*.01f,LiveNr::highBand.load()*.01f,
                 LiveNr::maxUp.load()*.01f,LiveNr::maxDown.load()*.01f,LiveNr::maxChroma.load()*.01f,g.modelCurve};
-        static_assert(sizeof(shape)==128);
-        cmd->SetComputeRoot32BitConstants(1,32,&shape,0);
+        if (photo && hdr) {
+            const auto& cfg=PhotoProfile();
+            shape.photographic=1.f;
+            shape.skin=cfg.skin; shape.contrast=cfg.contrast; shape.roll=cfg.roll;
+            shape.bloom=cfg.bloom; shape.vignette=cfg.vignette; shape.grain=cfg.grain;
+            shape.amount=1.25f; shape.colour=.75f; shape.tone=1.2f; shape.detail=1.1f;
+            shape.highlights=.7f; shape.shadows=.3f; shape.halo=.65f;
+            shape.brighten=1.1f; shape.darken=.9f; shape.chroma=.85f; shape.hue=.65f;
+            shape.low=1.1f; shape.mid=1.3f; shape.high=.8f;
+        }
+        static_assert(sizeof(shape)==160);
+        cmd->SetComputeRoot32BitConstants(1,40,&shape,0);
         cmd->Dispatch((w+7)/8,(h+7)/8,1);
         for(auto& b:transitions) std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
         cmd->ResourceBarrier(count,transitions);
