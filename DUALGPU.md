@@ -1,8 +1,21 @@
 # DualGPU 4090 + 5080 (experimental D3D12 fork)
 
-## GITC Photorealistic (INI only, off by default)
+## GITC Photorealistic (live, off by default)
 
-Set Photorealistic=true under [GITC] in OptiScaler.ini before launching. Keep
+In Dual GPU, select Composition > GITC Photorealistic. The receiver applies
+the pass strengths and effects from one snapshot per frame. Use Reset next to
+a slider or reset all photographic controls at once. For a direct comparison,
+choose Preview > Original | Processed and move Divider. The left side uses
+the original HDR10 frame from the 4090, bypassing receiver edits and sharpening.
+Both sides still use the same frame generation path. Preview is temporary.
+
+My profiles saves four named slots to OptiScaler.ini. Load slot applies the
+saved receiver settings immediately. Save Settings makes the current selection
+persistent. Model A, adapter selection, Async HDR and temporary monitoring
+controls are independent of slots. Changing resolution or precision can still
+recreate model resources. Editing intensity or lens effects does not.
+
+For manual configuration, set Photorealistic=true under [GITC] in OptiScaler.ini before launching. Keep
 model A, native HDR10, UseMenu=true, Fp16=true, Curve=1, Look=2 and Edit Cache off.
 The preset uses the existing receiver path. It leaves resolution, pass count,
 SR, FG and adapter selection alone. Check [GITC-photo] active=1 and [NR-FP16]

@@ -5596,6 +5596,126 @@ static void NodixOfferNote(const NodixGenOffer& o)
         ImGui::TextDisabled("FSR MFG: only with the game's DLSS Frame Generation (FG Input: DLSSG via Streamline)");
 }
 
+// Store the complete receiver setup, including values for currently inactive passes.
+static bool DrawReceiverProfiles(Config* c)
+{
+    if (!ImGui::TreeNode("My profiles")) return false;
+    CustomOptional<std::string>* slots[]={&c->PhotoSlot1,&c->PhotoSlot2,&c->PhotoSlot3,&c->PhotoSlot4};
+    static int selected=0;
+    static char name[48]{};
+    static std::string message;
+    auto title=[&](int i) {
+        auto data=slots[i]->value_or_default();
+        auto sep=data.find('|');
+        return std::to_string(i+1)+"  "+(sep==std::string::npos ? "Empty" : data.substr(sep+1,47));
+    };
+    if (ImGui::BeginCombo("Slot",title(selected).c_str())) {
+        for (int i=0;i<4;++i) if (ImGui::Selectable(title(i).c_str(),i==selected)) {
+            selected=i; name[0]=0; message.clear();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::InputText("Profile name",name,sizeof(name));
+    ImGui::TextWrapped("Stores the look, FP16 curve, pass sizes, local SR, receiver sharpness and photographic controls. Session previews are excluded.");
+    CustomOptional<int>* fields[]={
+        &c->DualLook,&c->DualCurve,&c->DualPasses,&c->DualLocalSr,&c->DualResolution,
+        &c->DualPass1,&c->DualPass2,&c->DualPass3,&c->DualPass4,&c->DualPass5,&c->DualPass6,
+        &c->DualPostSharpness,
+        &c->PhotoIntensity1,&c->PhotoIntensity2,&c->PhotoIntensity3,&c->PhotoIntensity4,&c->PhotoIntensity5,&c->PhotoIntensity6,
+        &c->PhotoFaceProtection,&c->PhotoLocalContrast,&c->PhotoHighlightRollOff,&c->PhotoBloom,&c->PhotoVignette,&c->PhotoGrain
+    };
+    CustomOptional<bool>* flags[]={&c->DualUseMenu,&c->DualFp16,&c->GitcPhotorealistic};
+    auto* slot=slots[selected];
+    if (ImGui::Button("Save to slot")) {
+        if (slot->value_or_default().find('|')!=std::string::npos) ImGui::OpenPopup("Replace this profile?");
+        else ImGui::OpenPopup("Save this profile?");
+    }
+    for (const char* prompt:{"Replace this profile?","Save this profile?"}) {
+        if (ImGui::BeginPopupModal(prompt,nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Writes the slot and current settings to OptiScaler.ini.");
+            if (ImGui::Button("Save")) {
+                std::ostringstream out;
+                out<<1;
+                for (auto* v:flags) out<<' '<<int(v->value_or_default());
+                for (auto* v:fields) out<<' '<<v->value_or_default();
+                std::string label=name;
+                for (auto& ch:label) if (ch=='|' || ch=='#' || ch==';' || ch=='%' || ch=='[' || ch==']') ch='_';
+                *slot=out.str()+"|"+(label.empty() ? "Custom" : label);
+                message=c->SaveIni() ? "Profile saved" : "Could not write OptiScaler.ini";
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+    }
+    bool loaded=false;
+    ImGui::SameLine();
+    if (ImGui::Button("Load slot")) {
+        const auto data=slot->value_or_default();
+        auto sep=data.find('|');
+        std::istringstream in(data.substr(0,sep));
+        int version=0,b[3]{},v[24]{};
+        static_assert(sizeof(fields)/sizeof(fields[0])==24);
+        bool ok=sep!=std::string::npos && (in>>version) && version==1;
+        for (auto& x:b) ok=ok && (in>>x) && (x==0 || x==1);
+        for (auto& x:v) ok=ok && (in>>x) && x>=0 && x<=100;
+        ok=ok && v[0]<=2 && v[1]>=1 && v[1]<=7 && v[2]>=1 && v[2]<=6 && v[3]<=3 && v[4]<=2;
+        for (int i=5;i<11;++i) ok=ok && v[i]>=25;
+        if (ok) {
+            for (int i=0;i<3;++i) *flags[i]=bool(b[i]);
+            for (int i=0;i<24;++i) *fields[i]=v[i];
+            LiveNr::postSharpness=v[11];
+            loaded=true;
+            message="Loaded. Save Settings to keep this selection.";
+        } else message="Empty or invalid profile";
+    }
+    if (!message.empty()) ImGui::TextWrapped("%s",message.c_str());
+    ImGui::TreePop();
+    return loaded;
+}
+
+static bool DrawPhotoControls(Config* c,int count)
+{
+    CustomOptional<int>* items[]={
+        &c->PhotoIntensity1,&c->PhotoIntensity2,&c->PhotoIntensity3,&c->PhotoIntensity4,&c->PhotoIntensity5,&c->PhotoIntensity6,
+        &c->PhotoFaceProtection,&c->PhotoLocalContrast,&c->PhotoHighlightRollOff,&c->PhotoBloom,&c->PhotoVignette,&c->PhotoGrain
+    };
+    const char* labels[]={"Pass 1","Pass 2","Pass 3","Pass 4","Pass 5","Pass 6",
+        "Face protection","Local contrast","Highlight roll-off","Bloom","Vignette","Grain"};
+    constexpr int defaults[]={100,85,70,60,50,40,75,30,45,10,8,2};
+    bool changed=false;
+    auto row=[&](int i) {
+        ImGui::PushID(i);
+        int x=std::clamp(items[i]->value_or_default(),0,100);
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x*.44f);
+        if (ImGui::SliderInt("##value",&x,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp)) {
+            *items[i]=x; changed=true;
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(x==defaults[i]);
+        if (ImGui::SmallButton("Reset")) { *items[i]=defaults[i]; changed=true; }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextUnformatted(labels[i]);
+        ImGui::PopID();
+    };
+    ImGui::SeparatorText("Photorealistic / pass intensity");
+    ImGui::TextWrapped("0%% still runs the pass. Reduce the pass count above to skip it.");
+    for (int i=0;i<count && i<6;++i) row(i);
+    ImGui::SeparatorText("Skin and lighting");
+    row(6); row(7); row(8);
+    if (ImGui::TreeNode("Lens and film")) {
+        row(9); row(10); row(11);
+        ImGui::TreePop();
+    }
+    if (ImGui::Button("Reset photographic controls")) {
+        for (int i=0;i<12;++i) *items[i]=defaults[i];
+        changed=true;
+    }
+    return changed;
+}
+
 static void DrawNodixDualSettings(Config* config, bool standalone = false)
 {
     if (standalone || ImGui::CollapsingHeader("NODIX Dual GPU - NR & presentation"))
@@ -5610,6 +5730,9 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
         };
         ImGui::PushID("GameplayNR");
         const auto beforeEdit=LiveNr::snapshot(config);
+        bool photoChanged=DrawReceiverProfiles(config);
+        static int compare=0, dividerPct=50;
+        if (photoChanged) compare=0;
         bool dragging=false, released=false;
         ImGui::SeparatorText("Gameplay  /  DLSS 5 on RTX 5080");
         if (!config->DlssNrEnabled.value_or_default())
@@ -5699,11 +5822,39 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
         }
         if (!localSr) ImGui::TextWrapped("Independent sizes need model A, motion, depth and Edit Cache off. SR input uses dimensions only. Refresh to sample a changed size.");
         ImGui::EndDisabled();
-        ImGui::SeparatorText("Colour after NR  /  Auto");
+        ImGui::SeparatorText("Colour after NR");
         ImGui::TextWrapped("HDR10 follows the game's PQ output. Colour edits are combined with the original HDR frame.");
         int look=std::clamp(config->DualLook.value_or_default(),0,2);
         const char* looks[]={"Native (no extra shader)","RenoDX - luminance and colour","GITC - tone and detail"};
-        if (ImGui::Combo("Composition",&look,looks,3)) config->DualLook=look;
+        bool photoSelected=config->GitcPhotorealistic.value_or_default() && look==2;
+        int style=photoSelected ? 3 : look;
+        const char* styles[]={"Native","RenoDX","GITC Normal","GITC Photorealistic"};
+        if (ImGui::Combo("Composition",&style,styles,4)) {
+            photoSelected=style==3;
+            config->GitcPhotorealistic=photoSelected;
+            config->DualLook=look=photoSelected ? 2 : style;
+            if (photoSelected) {
+                config->DualUseMenu=true;
+                config->DualFp16=true;
+                config->DualCurve=1;
+            }
+            photoChanged=true;
+        }
+        if (photoSelected) {
+            if (DrawPhotoControls(config,count)) photoChanged=true;
+            if (localSr==3) ImGui::TextWrapped("Choose local SR or SR + Residual instead of Pre-SR for FP16.");
+            if (!LiveNr::photoActive.load()) ImGui::TextWrapped("Waiting for model A, HDR10, GITC FP16 and Edit Cache off.");
+        }
+        ImGui::SeparatorText("Compare / HDR");
+        const char* compareModes[]={"Processed","Original | Processed","Original"};
+        if (ImGui::Combo("Preview",&compare,compareModes,3)) photoChanged=true;
+        if (compare==1 && ImGui::SliderInt("Divider",&dividerPct,1,99,"%d%%",ImGuiSliderFlags_AlwaysClamp)) photoChanged=true;
+        if (compare) ImGui::TextWrapped("Original uses the 4090 HDR frame before receiver NR, local SR and sharpening. FG keeps running.");
+        if (compare && !LiveNr::hdrActive.load()) ImGui::TextDisabled("Preview requires native HDR composition.");
+        if (photoChanged) {
+            if (compare) { LiveNr::preview=0; LiveNr::split=0; }
+            LiveNr::publishPhoto(config,compare==1 ? dividerPct : compare==2 ? 100 : 0);
+        }
         const auto edited=LiveNr::snapshot(config);
         const bool refresh=ImGui::Button("Refresh / retry");
         if (refresh || edited!=beforeEdit || (released && edited!=LiveNr::applied.load()))
@@ -5715,6 +5866,9 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
         ImGui::TextWrapped("Changes apply automatically. Save Settings keeps the profile after restart.");
         ImGui::SeparatorText("RTX 5080 / Last NR evaluation");
         const unsigned activeCurve=LiveNr::activeCurve.load();
+        const int modelId=LiveNr::model.load();
+        ImGui::Text("Model: %s   |   HDR composition: %s",modelId<0 ? "Waiting" : modelId==0 ? "A / Quality" : "B / Fast",
+                    LiveNr::hdrActive.load() ? "Linear FP16" : "Inactive");
         ImGui::Text("NR input: %s%s",activeCurve ? "FP16 / " : "",curves[activeCurve]);
         const unsigned accepted=LiveNr::accepted.load();
         const unsigned attempted=LiveNr::requested.load();
@@ -5723,7 +5877,7 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
         if (!attempted || !ow || !oh) ImGui::TextDisabled("Waiting for NR evaluation");
         else {
             ImGui::Text("Accepted %u / %u   |   Output %u x %u",accepted,attempted,ow,oh);
-            ImGui::TextWrapped("Active composition  %s",looks[LiveNr::activeLook.load()]);
+            ImGui::TextWrapped("Active composition  %s",LiveNr::photoActive.load() ? "GITC Photorealistic" : looks[LiveNr::activeLook.load()]);
             for (unsigned i=0;i<attempted && i<6;++i) {
                 const auto size=LiveNr::effective[i].load();
                 const unsigned w=size&65535u,h=size>>16;
@@ -5743,17 +5897,19 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
         flag("Override DLSS NR parameters",LiveNr::overrideNr);
         if (LiveNr::overrideNr.load()) {
             ImGui::BeginDisabled(!config->DualUseMenu.value_or_default());
-            slider("Model intensity (%)",LiveNr::intensity,0,100);
+            if (!photoSelected) slider("Model intensity (%)",LiveNr::intensity,0,100);
             slider("First pass tone (%)",LiveNr::localTone,0,200);
             slider("Later pass tone (%)",LiveNr::refinement,0,200);
             slider("Local structure (%)",LiveNr::structure,0,200);
-            slider("Skin structure (%)",LiveNr::skin,-100,250);
+            if (!photoSelected) slider("Skin structure (%)",LiveNr::skin,-100,250);
             ImGui::EndDisabled();
         }
         if (look || activeCurve) {
             ImGui::SeparatorText("HDR and colour / this session");
             ImGui::TextUnformatted(LiveNr::hdrActive.load() ?
                 "HDR10 PQ > Linear FP16 > HDR10 PQ" : "SDR proxy composition / waiting for native HDR10");
+            if (photoSelected) ImGui::TextWrapped("Photorealistic manages the tone, colour and highlight controls below.");
+            ImGui::BeginDisabled(photoSelected);
             if (LiveNr::hdrActive.load()) {
                 slider("Highlight protection (%)",LiveNr::highlights,0,100);
                 slider("Shadow protection (%)",LiveNr::shadows,0,100);
@@ -5779,9 +5935,11 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
                     ImGui::TreePop();
                 }
             }
+            ImGui::EndDisabled();
             bool meter=LiveNr::meter.load();
             if (ImGui::Checkbox("Auto exposure",&meter)) LiveNr::meter=meter;
             slider("Exposure (1/100 EV)",LiveNr::exposure,-200,200);
+            ImGui::BeginDisabled(compare!=0);
             slider("Bypass look on left (%)",LiveNr::split,0,100);
             ImGui::SeparatorText("Pass comparison / this session");
             int selected=LiveNr::preview.load();
@@ -5793,6 +5951,7 @@ static void DrawNodixDualSettings(Config* config, bool standalone = false)
                 if (int(LiveNr::previewActive.load())!=selected)
                     ImGui::TextDisabled("Selected pass unavailable or pending");
             }
+            ImGui::EndDisabled();
             flag("Measure input vs output per pass",LiveNr::measure);
             if (LiveNr::measure.load()) {
                 ImGui::TextWrapped("Absolute RGB difference in model space. 4096 samples every 30 frames. Includes resampling effects.");

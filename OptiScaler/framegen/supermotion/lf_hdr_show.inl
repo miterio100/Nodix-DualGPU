@@ -225,7 +225,8 @@ static bool HdrCompose(Pipeline& pipe, bool pq, ID3D12Resource* dst, bool direct
     lfCore.cmd->SetPipelineState(hdr_pso);
     lfCore.cmd->SetComputeRootDescriptorTable(0, gpu_at);
     struct { float white; UINT bypass, split, hdr; } constants = {
-        lfHdr.paper_white, bypass ? 1u : 0u, UINT_MAX,
+        lfHdr.paper_white, bypass ? 1u : 0u,
+        (linearLook && lfHdr.native_pq && lfHdr.comparePct) ? w*lfHdr.comparePct/100u : UINT_MAX,
         (lfHdr.keep ? 1u : 0u) | (pq ? 2u : 0u) | (lfHdr.native_pq ? 8u : 0u) | (fused ? 16u : 0u) | (linearLook ? 32u : 0u) |
         (sharp>0 ? UINT(sharp)<<8 : 0u)};
     lfCore.cmd->SetComputeRoot32BitConstants(1, 4, &constants, 0);

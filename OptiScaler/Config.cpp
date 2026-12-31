@@ -524,6 +524,10 @@ bool Config::Reload(std::filesystem::path iniPath)
             PhotoBloom.set_from_config(readInt("GITC", "Bloom"));
             PhotoVignette.set_from_config(readInt("GITC", "Vignette"));
             PhotoGrain.set_from_config(readInt("GITC", "Grain"));
+            PhotoSlot1.set_from_config(readString("GITC", "Slot1"));
+            PhotoSlot2.set_from_config(readString("GITC", "Slot2"));
+            PhotoSlot3.set_from_config(readString("GITC", "Slot3"));
+            PhotoSlot4.set_from_config(readString("GITC", "Slot4"));
             DualResolution.set_from_config(readInt("NodixDual", "Resolution"));
             DualLook.set_from_config(readInt("NodixDual", "Look"));
             DualPass6.set_from_config(readInt("NodixDual", "Pass6"));
@@ -2073,6 +2077,10 @@ bool Config::SaveIni()
         ini.SetValue("GITC", "Bloom", GetIntValue(Instance()->PhotoBloom.value_for_config()).c_str());
         ini.SetValue("GITC", "Vignette", GetIntValue(Instance()->PhotoVignette.value_for_config()).c_str());
         ini.SetValue("GITC", "Grain", GetIntValue(Instance()->PhotoGrain.value_for_config()).c_str());
+        ini.SetValue("GITC", "Slot1", Instance()->PhotoSlot1.value_for_config().value_or("auto").c_str());
+        ini.SetValue("GITC", "Slot2", Instance()->PhotoSlot2.value_for_config().value_or("auto").c_str());
+        ini.SetValue("GITC", "Slot3", Instance()->PhotoSlot3.value_for_config().value_or("auto").c_str());
+        ini.SetValue("GITC", "Slot4", Instance()->PhotoSlot4.value_for_config().value_or("auto").c_str());
         ini.SetValue("NodixDual", "Resolution", GetIntValue(Instance()->DualResolution.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Look", GetIntValue(Instance()->DualLook.value_for_config()).c_str());
         ini.SetValue("NodixDual", "Pass6", GetIntValue(Instance()->DualPass6.value_for_config()).c_str());

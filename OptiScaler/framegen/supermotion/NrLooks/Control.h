@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <algorithm>
 #include <cstdint>
@@ -9,6 +10,39 @@
 // manipulates live handles. Present consumes an edit at a frame boundary.
 namespace LiveNr {
 using Word = std::uint64_t;
+struct PhotoSettings {
+    bool enabled;
+    int compare;
+    float intensity[6];
+    float skin,contrast,roll,bloom,vignette,grain;
+};
+inline std::mutex photoLock;
+inline PhotoSettings photoState{};
+inline std::atomic<int> model{-1};
+inline std::atomic<bool> photoActive{false};
+inline PhotoSettings photoSnapshot() {
+    std::lock_guard<std::mutex> lock(photoLock);
+    return photoState;
+}
+template<class C> inline void publishPhoto(C* cfg,int compare=0) {
+    auto pct=[](int v){ return std::clamp(v,0,100)*.01f; };
+        const auto next=PhotoSettings{cfg->GitcPhotorealistic.value_or_default(),compare,
+            {pct(cfg->PhotoIntensity1.value_or_default()),
+             pct(cfg->PhotoIntensity2.value_or_default()),
+             pct(cfg->PhotoIntensity3.value_or_default()),
+             pct(cfg->PhotoIntensity4.value_or_default()),
+             pct(cfg->PhotoIntensity5.value_or_default()),
+             pct(cfg->PhotoIntensity6.value_or_default())},
+            pct(cfg->PhotoFaceProtection.value_or_default()),
+            pct(cfg->PhotoLocalContrast.value_or_default()),
+            pct(cfg->PhotoHighlightRollOff.value_or_default()),
+            pct(cfg->PhotoBloom.value_or_default()),
+            pct(cfg->PhotoVignette.value_or_default()),
+            pct(cfg->PhotoGrain.value_or_default())};
+
+    std::lock_guard<std::mutex> lock(photoLock);
+    photoState=next;
+}
 inline std::atomic<Word> pending{0}, applied{0}, input{0};
 // Independent of NR history. Slider edits must not flush the relay.
 inline std::atomic<int> postSharpness{0}, effectiveSharpness{-1};
@@ -71,6 +105,7 @@ template<class C> inline Word snapshot(C* c) {
     return b;
 }
 inline void resetStatus() {
+    model=-1; photoActive=false;
     activeCurve=0;
     samplesReady=0;
     previewActive=0;

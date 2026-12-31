@@ -475,7 +475,8 @@ class Config
     CustomOptional<bool> DualFp16 { false };
     CustomOptional<int> DualCurve { 1 };
     CustomOptional<int> DualPostSharpness { 25 };
-    // Startup only. Excluded from the live NR menu.
+    // Named receiver profiles store versioned settings independently of the active look.
+    CustomOptional<std::string> PhotoSlot1 { "" }, PhotoSlot2 { "" }, PhotoSlot3 { "" }, PhotoSlot4 { "" };
     CustomOptional<bool> GitcPhotorealistic { false };
     CustomOptional<int> PhotoIntensity1 { 100 };
     CustomOptional<int> PhotoIntensity2 { 85 };

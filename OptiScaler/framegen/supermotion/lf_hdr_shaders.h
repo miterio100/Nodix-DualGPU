@@ -121,6 +121,12 @@ void CSMain(uint3 cell : SV_DispatchThreadID)
     target.GetDimensions(w, h);
     if (cell.x >= w || cell.y >= h) return;
     if ((displayMode & 32) != 0) {
+        // Compare with native HDR10 before NR, local SR and sharpening.
+        if (divider!=0xffffffffu && cell.x<divider) {
+            float3 original=screenPic.Load(int3(cell.xy,0)).rgb;
+            target[cell.xy]=float4((displayMode&2) ? original : DecodeGamePQ(original),1);
+            return;
+        }
         float3 scene=netAfter.Load(int3(cell.xy,0)).rgb;
         uint sharpPct=(displayMode>>8)&255u;
         [branch] if (sharpPct!=0)

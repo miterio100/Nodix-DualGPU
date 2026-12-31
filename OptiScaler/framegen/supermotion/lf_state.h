@@ -86,6 +86,7 @@ struct HdrState
     bool native_pq = false;
     bool apply_nr = false;
     ID3D12Resource* linearLook=nullptr;
+    UINT comparePct=0;
     // Borrowed from the current NR submission until this frame's HDR/FG commands.
     ID3D12Resource *edited=nullptr, *reduced=nullptr, *guide=nullptr, *resolved=nullptr;
     bool keep = false;

@@ -2359,7 +2359,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     else {
         LiveNr::hdrActive=false; LiveNr::samplesReady=0; LiveNr::previewActive=0;
     }
-    const auto& photoCfg=dlss5::PhotoProfile();
+    const auto photoCfg=LiveNr::photoSnapshot();
     const bool photo=photoCfg.enabled && preset==0 && curve==1 && lookMode==2 && applyLook;
     if (photoCfg.enabled && (reset || g_inproc_real_count%300==0))
         Trace("[GITC-photo] active=%d preset=%u curve=%u look=%u passes=%u intensities=%.2f/%.2f/%.2f",int(photo),preset,curve,lookMode,passes,
@@ -3035,7 +3035,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     else
         dlss5::g.finish_hist_valid = false;
 
-    auto* displayResult=applyLook ? dlss5::nrLook.compose(lookMode,reset,photo) : dlss5::g.result;
+    auto* displayResult=applyLook ? dlss5::nrLook.compose(lookMode,reset,photo,photoCfg) : dlss5::g.result;
     const bool borrowOutput=hdrLocal && sr_done && (directOutput || fuse);
     if (!borrowOutput && !curve) {
     D3D12_RESOURCE_BARRIER copy_in[] = {
@@ -3063,6 +3063,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         Trace("[NR-FP16] curve=%u passes=%u accepted=%u",curve,passes,UINT(LiveNr::accepted.load()));
     if (applyLook) {
         if (displayResult==dlss5::g.result) lfHdr.linearLook=dlss5::nrLook.sceneOut;
+        lfHdr.comparePct=UINT(std::clamp(photoCfg.compare,0,100));
         if (dlss5::nrLook.measured) {
             dlss5::nrLook.pendingMark=fence;
             dlss5::nrLook.submitted=dlss5::nrLook.measured;
@@ -3081,6 +3082,8 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         Trace("[HDR-path] directInput=%d directOutput=%d fusedResidual=%d",int(borrowInput),int(borrowOutput),int(fuse && sr_done));
     }
     LiveNr::activeLook=applyLook ? lookMode : 0;
+    LiveNr::photoActive=photo;
+    LiveNr::model=nr ? int(preset) : -1;
     dlss5::nrTimer.submittedMark = fence;
     dlss5::nrTimer.pending = timedPasses;
     if (!wait_gpu) return true;

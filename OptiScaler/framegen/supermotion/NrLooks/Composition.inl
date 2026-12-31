@@ -4,32 +4,7 @@
 #include "compose.generated.h"
 #include "probe.generated.h"
 
-// INI-only configuration is immutable until the next process launch.
-struct PhotoSettings {
-    bool enabled;
-    float intensity[6];
-    float skin,contrast,roll,bloom,vignette,grain;
-};
-static const PhotoSettings& PhotoProfile() {
-    static const PhotoSettings profile=[] {
-        auto* cfg=Config::Instance();
-        auto pct=[](int v){ return std::clamp(v,0,100)*.01f; };
-        return PhotoSettings{cfg->GitcPhotorealistic.value_or_default(),
-            {pct(cfg->PhotoIntensity1.value_or_default()),
-             pct(cfg->PhotoIntensity2.value_or_default()),
-             pct(cfg->PhotoIntensity3.value_or_default()),
-             pct(cfg->PhotoIntensity4.value_or_default()),
-             pct(cfg->PhotoIntensity5.value_or_default()),
-             pct(cfg->PhotoIntensity6.value_or_default())},
-            pct(cfg->PhotoFaceProtection.value_or_default()),
-            pct(cfg->PhotoLocalContrast.value_or_default()),
-            pct(cfg->PhotoHighlightRollOff.value_or_default()),
-            pct(cfg->PhotoBloom.value_or_default()),
-            pct(cfg->PhotoVignette.value_or_default()),
-            pct(cfg->PhotoGrain.value_or_default())};
-    }();
-    return profile;
-}
+
 
 struct NrLook {
     ID3D12Resource *out=nullptr, *exposure=nullptr;
@@ -133,7 +108,7 @@ struct NrLook {
         cmd->ResourceBarrier(2,barriers);
     }
 
-    ID3D12Resource* compose(UINT mode,bool reset,bool photo) {
+    ID3D12Resource* compose(UINT mode,bool reset,bool photo,const LiveNr::PhotoSettings& cfg) {
         const bool native=lfHdr.native_pq && lfHdr.keep && lfCap.bridge12 &&
             lfCap.bridge12->GetDesc().Width==w && lfCap.bridge12->GetDesc().Height==h;
         if (native && !sceneOut)
@@ -211,7 +186,6 @@ struct NrLook {
                 LiveNr::saturation.load()*.01f,LiveNr::lowBand.load()*.01f,LiveNr::midBand.load()*.01f,LiveNr::highBand.load()*.01f,
                 LiveNr::maxUp.load()*.01f,LiveNr::maxDown.load()*.01f,LiveNr::maxChroma.load()*.01f,g.modelCurve};
         if (photo && hdr) {
-            const auto& cfg=PhotoProfile();
             shape.photographic=1.f;
             shape.skin=cfg.skin; shape.contrast=cfg.contrast; shape.roll=cfg.roll;
             shape.bloom=cfg.bloom; shape.vignette=cfg.vignette; shape.grain=cfg.grain;

@@ -4400,6 +4400,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         const auto previous=LiveNr::applied.load();
         auto next=LiveNr::consume();
         if (!previous) {
+            LiveNr::publishPhoto(Config::Instance());
             LiveNr::postSharpness=std::clamp(Config::Instance()->DualPostSharpness.value_or_default(),0,100);
             if (!next) next=LiveNr::snapshot(Config::Instance());
         }
