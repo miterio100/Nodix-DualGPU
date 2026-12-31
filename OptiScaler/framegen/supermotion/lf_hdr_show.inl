@@ -87,7 +87,8 @@ static bool HdrPipelineReady(UINT w, UINT height, DXGI_FORMAT format)
 
 static ID3D12Resource *HdrPrepareFrame(Pipeline &pipe, bool pq)
 {
-    const bool bypass = true;   // the source's own picture: nothing reworked it
+    // rgba holds this frame's unedited network input, including when local SR ran.
+    const bool bypass = !lfHdr.apply_nr;
     const UINT w = pipe.stretched ? pipe.screen_w : pipe.work_w;
     const UINT height = pipe.stretched ? pipe.screen_h : pipe.work_h;
     if (!lfCap.bridge12 || !lfCap.has_frame) return nullptr;
@@ -99,7 +100,7 @@ static ID3D12Resource *HdrPrepareFrame(Pipeline &pipe, bool pq)
     const UINT step_bytes = lfCore.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpu_at = hdr_heap->GetCPUDescriptorHandleForHeapStart();
 
-    ID3D12Resource *inputs[] = {lfCap.bridge12, pipe.picture.gpu_tex, pipe.picture.gpu_tex};
+    ID3D12Resource *inputs[] = {lfCap.bridge12, lfCap.rgba, pipe.picture.gpu_tex};
     for (auto *input : inputs)
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
@@ -118,19 +119,23 @@ static ID3D12Resource *HdrPrepareFrame(Pipeline &pipe, bool pq)
     D3D12_RESOURCE_BARRIER barriers_in[] = {
         Barrier(hdr_target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+    auto proxyIn = Barrier(lfCap.rgba, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     lfCore.cmd->ResourceBarrier(2, barriers_in);
+    lfCore.cmd->ResourceBarrier(1, &proxyIn);
     lfCore.cmd->SetDescriptorHeaps(1, &hdr_heap);
     lfCore.cmd->SetComputeRootSignature(hdr_root);
     lfCore.cmd->SetPipelineState(hdr_pso);
     lfCore.cmd->SetComputeRootDescriptorTable(0, hdr_heap->GetGPUDescriptorHandleForHeapStart());
     struct { float white; UINT bypass, split, hdr; } constants = {
         lfHdr.paper_white, bypass ? 1u : 0u, UINT_MAX,
-        (lfHdr.keep ? 1u : 0u) | (pq ? 2u : 0u)};
+        (lfHdr.keep ? 1u : 0u) | (pq ? 2u : 0u) | (lfHdr.native_pq ? 8u : 0u)};
     lfCore.cmd->SetComputeRoot32BitConstants(1, 4, &constants, 0);
     lfCore.cmd->Dispatch((w+7)/8, (height+7)/8, 1);
     D3D12_RESOURCE_BARRIER barriers_out[] = {
         Barrier(hdr_target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
         Barrier(lfCap.bridge12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)};
+    auto proxyOut = Barrier(lfCap.rgba, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    lfCore.cmd->ResourceBarrier(1, &proxyOut);
     lfCore.cmd->ResourceBarrier(2, barriers_out);
     if (!AwaitMark(lfCore.timeline, CmdSubmit(), 30000)) return nullptr;
     return hdr_target;
@@ -139,7 +144,7 @@ static ID3D12Resource *HdrPrepareFrame(Pipeline &pipe, bool pq)
 // DLSS MFG takes HDR10/PQ; without it the picture goes out as scRGB.
 static bool ShowHdr(Pipeline &pipe)
 {
-    const bool pq = lfHdr.keep && FgRequested();
+    const bool pq = lfHdr.keep && (lfHdr.native_pq || FgRequested());
     if (!ShowFormatReady(true, pq)) return false;
     auto color = HdrPrepareFrame(pipe, pq);
     if (!color) return false;

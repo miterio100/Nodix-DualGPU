@@ -5596,9 +5596,9 @@ static void NodixOfferNote(const NodixGenOffer& o)
         ImGui::TextDisabled("FSR MFG: only with the game's DLSS Frame Generation (FG Input: DLSSG via Streamline)");
 }
 
-static void DrawNodixDualSettings(Config* config)
+static void DrawNodixDualSettings(Config* config, bool standalone = false)
 {
-    if (ImGui::CollapsingHeader("NODIX Dual GPU - NR & presentation"))
+    if (standalone || ImGui::CollapsingHeader("NODIX Dual GPU - NR & presentation"))
     {
         if (!config->DualGpu5080.value_or_default()) {
             ImGui::TextWrapped("Enable DualGPU and restart before editing receiver passes.");
@@ -5612,7 +5612,7 @@ static void DrawNodixDualSettings(Config* config)
         ImGui::SeparatorText("Gameplay  /  DLSS 5 on RTX 5080");
         if (!config->DlssNrEnabled.value_or_default())
             ImGui::TextWrapped("Enable DLSS 5 to run NR. Frame generation stays under Super Motion control.");
-        toggle("Set passes here (override launcher)",config->DualUseMenu);
+        toggle("Control NR passes here (override startup profile)",config->DualUseMenu);
         int localSr=std::clamp(config->DualLocalSr.value_or_default(),0,3);
         if (ImGui::Button("3 passes at 67% + local SR")) {
             config->DualUseMenu=true;
@@ -5679,7 +5679,8 @@ static void DrawNodixDualSettings(Config* config)
         }
         if (!localSr) ImGui::TextWrapped("Independent sizes need model A, motion, depth and Edit Cache off. SR input uses dimensions only. Apply again to sample a changed size.");
         ImGui::EndDisabled();
-        ImGui::SeparatorText("Colour after NR  /  SDR");
+        ImGui::SeparatorText("Colour after NR  /  Auto");
+        ImGui::TextWrapped("HDR10 follows the game's PQ output. Colour edits are combined with the original HDR frame.");
         int look=std::clamp(config->DualLook.value_or_default(),0,2);
         const char* looks[]={"Native (no extra shader)","RenoDX - NODIX luminance and colour","GITC - tone and detail"};
         if (ImGui::Combo("Composition",&look,looks,3)) config->DualLook=look;
@@ -11572,6 +11573,7 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
         { "main", "Upscaling", RenderUpscalerStateMessage },
         { "main", "Latency" },
         { "main", "DLSS 5" },
+        { "main", "Dual GPU", [](RenderMenuContext& c) { DrawNodixDualSettings(c.config, true); } },
         { "system", "Textures", nullptr, [](RenderMenuContext& c) { return c.state.swapchainApi != Vulkan; } },
         { "system", "Compatibility" },
         { "advanced", "Menu" },
@@ -11590,8 +11592,8 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
     const auto pluginTabs = PluginApi::GetTabs();
     const int tabCount = builtinTabCount + (int) pluginTabs.size();
 
-    // NODIX: everything after DLSS 5 is behind the "More" button
-    constexpr int firstMoreTab = 5;
+    // NODIX: everything after Dual GPU is behind the "More" button
+    constexpr int firstMoreTab = 6;
     static bool showMoreTabs = false;
 
     auto isTabVisible = [&](int i)
@@ -12073,6 +12075,11 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
             {
                 heading = "Latency & Sync";
                 subtitle = "Low-latency markers (Reflex / XeLL / Anti-Lag), frame rate cap, and V-Sync overrides.";
+            }
+            else if (strcmp(tab.label, "Dual GPU") == 0)
+            {
+                heading = "Dual GPU - RTX 4090 + RTX 5080";
+                subtitle = "Choose passes and local SR, then Apply now. Save Settings keeps changes after restart.";
             }
             else if (strcmp(tab.label, "DLSS 5") == 0)
             {

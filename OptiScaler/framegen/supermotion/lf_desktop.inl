@@ -206,6 +206,7 @@ static void DeskStop()
     lfCap.has_frame = false;
     lfHdr.keep = false;
     lfHdr.float_frames = false;
+    lfHdr.native_pq = lfHdr.apply_nr = false;
     HdrRelease();
     Luma11Stop();
     if (lfCap.bridge12) { lfCap.bridge12->Release(); lfCap.bridge12 = nullptr; }
@@ -1238,6 +1239,8 @@ static bool SwizzleIntoPicture(Pipeline &pipe, bool deferLuma)
         lfCap.display = HdrDisplayOf(lfCap.monitor);
         last_display_query = GetTickCount64();
     }
+    // A successful game SetColorSpace1 is authoritative for the in-process PQ path.
+    lfHdr.keep = lfHdr.native_pq || (lfHdr.float_frames && HdrSwitchOn() && lfCap.display.hdr_on);
     lfHdr.paper_white = lfCap.display.sdr_white;
     if (!CmdOpen()) return false;
     GpuStageOpen(GS_CONVERT);
@@ -1256,7 +1259,8 @@ static bool SwizzleIntoPicture(Pipeline &pipe, bool deferLuma)
     lfCore.cmd->SetComputeRootDescriptorTable(1, g1);
 
     struct { UINT is_float; float white; UINT rotate180; } hdr = {
-        lfHdr.float_frames ? (lfHdr.keep ? 1u : 2u) : 0u, lfHdr.paper_white,
+        lfHdr.native_pq ? 3u :
+            (lfHdr.float_frames ? (lfHdr.keep ? 1u : 2u) : 0u), lfHdr.paper_white,
         (lfCap.live && lfCap.upside_down) ? 1u : 0u };
     lfCore.cmd->SetComputeRoot32BitConstants(2, 3, &hdr, 0);
     lfCore.cmd->Dispatch((lfCap.w + 7) / 8, (lfCap.h + 7) / 8, 1);

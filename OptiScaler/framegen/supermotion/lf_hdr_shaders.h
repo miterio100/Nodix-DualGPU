@@ -5,7 +5,19 @@
 
 // HDR10 output remains HDR. Optional SDR recorders receive a tone-mapped copy.
 
-static const char kHdrInHlsl[] = R"hlsl(
+// ST.2084 BT.2020 -> linear Rec.709, in units of 80 nits.
+#define NODIX_GAME_PQ \
+    "float3 DecodeGamePQ(float3 code)\n" \
+    "{\n" \
+    "    float3 p = pow(saturate(code), 32.0 / 2523.0);\n" \
+    "    float3 v = max(p - 3424.0 / 4096.0, 0.0) /\n" \
+    "               max(2413.0 / 128.0 - (2392.0 / 128.0) * p, 1e-6);\n" \
+    "    float3 wide = 125.0 * pow(v, 16384.0 / 2610.0);\n" \
+    "    return mul(float3x3(1.660491, -.587641, -.072850,\n" \
+    "                        -.124550, 1.132900, -.008350,\n" \
+    "                        -.018151, -.100579, 1.118730), wide);\n" \
+    "}\n"
+static const char kHdrInHlsl[] = NODIX_GAME_PQ R"hlsl(
 float ToLinear1(float c) { return c <= .04045 ? c / 12.92 : pow(max((c + .055) / 1.055, 0), 2.4); }
 float3 SrgbToLinear(float3 v) { return float3(ToLinear1(v.r), ToLinear1(v.g), ToLinear1(v.b)); }
 float ToSrgb1(float c) { return c <= .0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - .055; }
@@ -42,13 +54,14 @@ void CSMain(uint3 cell : SV_DispatchThreadID)
     if (cell.x >= w || cell.y >= h) return;
     int2 from = upsideDown ? int2(w - 1 - cell.x, h - 1 - cell.y) : int2(cell.xy);
     float4 c = source.Load(int3(from, 0));
-    if (floatMode == 1) c = float4(LinearToSrgb(max(c.rgb, 0) / (white + Brightest(c.rgb))), 1);
+    if (floatMode == 3) c.rgb = DecodeGamePQ(c.rgb);
+    if (floatMode == 1 || floatMode == 3) c = float4(LinearToSrgb(max(c.rgb, 0) / (max(white, 1e-3) + Brightest(c.rgb))), 1);
     else if (floatMode == 2) c = float4(ScRgbToSdr(c.rgb, white), 1);
     target[cell.xy] = c;
 }
 )hlsl";
 
-static const char kHdrOutHlsl[] = R"hlsl(
+static const char kHdrOutHlsl[] = NODIX_GAME_PQ R"hlsl(
 float ToLinear1(float c) { return c <= .04045 ? c / 12.92 : pow(max((c + .055) / 1.055, 0), 2.4); }
 float3 SrgbToLinear(float3 v) { return float3(ToLinear1(v.r), ToLinear1(v.g), ToLinear1(v.b)); }
 float ToSrgb1(float c) { return c <= .0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - .055; }
@@ -80,6 +93,13 @@ void CSMain(uint3 cell : SV_DispatchThreadID)
     float3 before = SrgbToLinear(netBefore.Load(int3(cell.xy, 0)).rgb);
     float3 after = SrgbToLinear(netAfter.Load(int3(cell.xy, 0)).rgb);
     bool keep = untouched || (divider != 0xffffffff && cell.x < divider);
+    if (displayMode & 8) {
+        if ((displayMode & 2) && (keep || all(before == after))) {
+            target[cell.xy] = float4(screen, 1);
+            return;
+        }
+        screen = DecodeGamePQ(screen);
+    }
     float3 outRgb = keep ? screen : screen + (white + Brightest(screen)) * clamp(after - before, -.25, .25);
     if (!untouched && divider != 0xffffffff && cell.x >= divider && cell.x < divider + 2)
         outRgb = white * SrgbToLinear(float3(118.0 / 255.0, 185.0 / 255.0, 0));

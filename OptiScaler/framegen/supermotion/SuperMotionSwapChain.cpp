@@ -4742,6 +4742,15 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
             beforeStamp=0.0; entered=0;
         }
     }
+    // Follow the game's explicit DXGI declaration, never infer PQ from bit depth.
+    const bool pqSource = _gameFormat == DXGI_FORMAT_R10G10B10A2_UNORM &&
+        InterlockedCompareExchange(&_sourcePQ, 0, 0) != 0;
+    if (lfHdr.native_pq != pqSource) {
+        lfHdr.native_pq = pqSource;
+        lfShow.color_space_set = false;
+        Trace("[hdr] native HDR10 PQ/BT.2020 input=%d", int(pqSource));
+    }
+    lfHdr.apply_nr = false;
     if (!SwizzleIntoPicture(g_inproc_pipe, deferLuma))
         return lateGate ? gate() : S_OK;
 
@@ -4840,6 +4849,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         dualNrMotion = _relay ? _relay->nrMotion : nullptr;
         if (profileRelay) dualSample.preNr = PhaseClock();
         const bool nrOk = Dlss5Run(g_inproc_pipe, restart, false, !generating);
+        lfHdr.apply_nr = nrOk && lfHdr.keep;
         if (!nrOk && _relay) LiveNr::resetStatus();
         if (profileRelay) dualSample.postNr = PhaseClock();
         dualPreSr=nullptr;
@@ -4880,7 +4890,8 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
                   lfCore.direct_queue == _computeQueue;
     dualFgReset = _relay && nativeMVs && g_opti_frame.depth && restart &&
                   lfCore.direct_queue == _computeQueue;
-    ShowPassThrough(g_inproc_pipe);
+    if (!ShowPassThrough(g_inproc_pipe) && lfHdr.native_pq && g_inproc_real_count % 120 == 0)
+        Trace("[hdr] native PQ presentation failed; check output colour space and FG");
     dualFgReset = false;
     dualFgInput = false;
     if (qpAdmission && generating && !g_fg.stop && !g_fg.failed && lfCore.timeline) {
@@ -5179,7 +5190,11 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::CheckColorSpaceSupport(DXGI_COLO
 }
 HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace)
 {
-    return _real3 ? _real3->SetColorSpace1(ColorSpace) : E_NOINTERFACE;
+    const HRESULT hr = _real3 ? _real3->SetColorSpace1(ColorSpace) : E_NOINTERFACE;
+    if (SUCCEEDED(hr)) {
+        InterlockedExchange(&_sourcePQ, ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    }
+    return hr;
 }
 HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void* pMetaData)
 {

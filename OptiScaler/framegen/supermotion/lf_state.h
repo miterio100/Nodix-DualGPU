@@ -83,6 +83,8 @@ static PhaseState lfPhase;
 struct HdrState
 {
     bool float_frames = false;
+    bool native_pq = false;
+    bool apply_nr = false;
     bool keep = false;
     float paper_white = 1.0f;
 };

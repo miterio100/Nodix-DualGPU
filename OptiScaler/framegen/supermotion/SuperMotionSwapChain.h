@@ -89,6 +89,7 @@ class SuperMotionSwapChain final : public IDXGISwapChain4
     ID3D12Resource* _buffers[kMaxBuffers] = {};
     UINT _gameBufferCount = 0;
     DXGI_FORMAT _gameFormat = DXGI_FORMAT_UNKNOWN;
+    volatile LONG _sourcePQ = 0;
     UINT _gameFlags = 0;
     UINT _width = 0;
     UINT _height = 0;
