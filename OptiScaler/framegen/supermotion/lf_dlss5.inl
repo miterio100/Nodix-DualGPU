@@ -900,8 +900,10 @@ static void ReleaseNrHandle(NVSDK_NGX_Handle *&h)
     h = nullptr;
 }
 
+static void ClearPhotography();
 static void ReleaseFeatures()
 {
+    ClearPhotography();
     NodixVit::Clear();
     for (auto &e : g.extras) ReleaseNrHandle(e);
     ReleaseNrHandle(g.feature);
@@ -1250,6 +1252,7 @@ static bool CreateOneFeature(UINT nw, UINT nh, UINT preset, NVSDK_NGX_Handle **o
 }
 
 #include "lf_nr_profiles.inl"
+#include "Photo/Photography.inl"
 
 static bool EnsureMotionTargets(UINT nw, UINT nh)
 {
@@ -2237,12 +2240,13 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         dlss5::g.scratch && dlss5::g.extras[passes-2];
     // dualNrMotion is supplied only by the in-process DualFrameRelay.
     // lfRelay.on describes a different hop (presentation to another monitor GPU).
-    auto* scaled = multiReady && ping && nativeMotion && !preset &&
+    const bool photography=NodixPhoto::active.load() && nr && !sr && !small_nr && !from_source_copy;
+    auto* scaled = !photography && multiReady && ping && nativeMotion && !preset &&
         (passes==3 || (passes==2 && DualStartup().menu)) &&
         g_dlss5_depth.tex && !g_dlss5_depth_refused && !dlss5::EditCache::enabled()
         ? dlss5::SelectScaleProfile(nw,nh) : nullptr;
     if (!scaled && dlss5::currentScaleProfile) dlss5::currentScaleProfile->reset=true;
-    const bool rotateNr = (!scaled || dlss5::ScaleOptions().overlap) && asyncNr && requestedBanks > 1 && nr && !sr && !small_nr && !wait_gpu &&
+    const bool rotateNr = !photography && (!scaled || dlss5::ScaleOptions().overlap) && asyncNr && requestedBanks > 1 && nr && !sr && !small_nr && !wait_gpu &&
         nativeMotion && g_dlss5_depth.tex && !g_dlss5_depth_refused &&
         (passes == 1 || (multi && multiReady)) &&
         // Reset temporal history on the GPU as usual. Only established
@@ -2251,6 +2255,9 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         !dlss5::g.need_warmup && dlss5::spareNr.ensure();
     if (reset && QpPipeline().history) Trace("[QP] NR reset rotate=%d", int(rotateNr));
     if (!dlss5::AcquireNrFrame(rotateNr)) return false;
+    const bool protectFaces=photography && NodixPhoto::keep.load();
+    const bool applyPhoto=photography && dlss5::photo.setup(pic_w,pic_h,protectFaces);
+    bool twinOk=false;
 
     const float raw_intensity = std::clamp(smOpt.dlss5_intensity.load(), 0, 300) / 100.0f;
     const float net_intensity = std::min(raw_intensity, 1.0f);
@@ -2327,7 +2334,9 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     if (nr) // NODIX r138k: DLSS 5 itself (with only the upscaler asked, the network's input goes on as it is)
     {
     // Choose parity so that the last pass lands directly in the postprocess target.
-    const bool pingPong = ping && multiReady;
+    const bool photoPing=photography && passes>=2 && passes<=dlss5::kMaxPasses &&
+        dlss5::g.scratch && dlss5::g.extras[passes-2];
+    const bool pingPong = (ping && multiReady) || photoPing;
     auto *const finalTarget = nr_result;
     auto *otherTarget = dlss5::g.scratch;
     if (pingPong && ((passes % 2 == 0) || (scaled && scaled->fused))) std::swap(nr_result, otherTarget);
@@ -2358,8 +2367,10 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     dlss5::g.params->Set("DLSSNR.Intensity", net_intensity);
     dlss5::g.params->Set("DLSSNR.LocalToneStrength", std::clamp(smOpt.dlss5_tone.load(), 0, 200) / 100.0f);
     dlss5::g.params->Set("DLSSNR.LocalStructureStrength", std::clamp(smOpt.dlss5_structure.load(), 0, 200) / 100.0f);
-    dlss5::g.params->Set("DLSSNR.SkinStructureStrength", std::clamp(smOpt.dlss5_skin.load(), -100, 250) / 100.0f);
-    dlss5::g.params->Set("DLSSNR.UseAutoMask", 1u);
+    dlss5::g.params->Set("DLSSNR.SkinStructureStrength", photography ? 1.f : std::clamp(smOpt.dlss5_skin.load(), -100, 250) / 100.0f);
+    const bool useTwin=applyPhoto && protectFaces && dlss5::photo.twin && !dlss5::photo.twinFailed;
+    dlss5::g.params->Set("DLSSNR.UseAutoMask", useTwin ? 0u : 1u);
+    if (photography) dlss5::g.params->Set("DLSSNR.MaskBlendMode",1u);
     dlss5::g.params->Set("DLSSNR.Style", static_cast<unsigned>(std::clamp(smOpt.dlss5_style.load(), 0, 2)));
     dlss5::g.params->Set("DLSSNR.UICorrection", 1u);
 
@@ -2418,7 +2429,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
 
     auto& ec = dlss5::editCache;
     const auto zd = depth_tex ? depth_tex->GetDesc() : D3D12_RESOURCE_DESC{};
-    const bool useEdit = dlss5::EditCache::enabled() && nativeMotion && pingPong &&
+    const bool useEdit = !photography && dlss5::EditCache::enabled() && nativeMotion && pingPong &&
         preset == 0 && passes == 3 && !sr && !resetExtras && depth_tex &&
         (zd.Format == DXGI_FORMAT_R32_FLOAT || zd.Format == DXGI_FORMAT_R16_FLOAT) &&
         !(zd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
@@ -2446,7 +2457,7 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     // swap-chain Present count. Missing guides and failed passes break continuity.
     static unsigned lastVitFrame=0;
     static bool vitReady=false;
-    const bool vit = NodixVit::Mode() && nativeMotion && depth_tex && !sr &&
+    const bool vit = !photography && NodixVit::Mode() && nativeMotion && depth_tex && !sr &&
                      !small_nr && !preset && passes==3 && pingPong && !useEdit;
     const bool vitReset = resetHistory || (scaled && scaled->reset) || !vitReady || lastVitFrame+1!=g_inproc_real_count;
     vitReady=false;
@@ -2491,6 +2502,13 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
 
     UINT acceptedPasses = NVSDK_NGX_FAILED(status) ? 0u : 1u;
     if (timing) { dlss5::nrTimer.stamp(1); timedPasses = acceptedPasses; }
+    if (useTwin && acceptedPasses) {
+        bool exception=false;
+        twinOk=dlss5::photo.protect(nr_result,resetHistory,exception);
+        if (exception) { DropCommands(); return false; }
+        if (!twinOk) dlss5::g.params->Set("DLSSNR.UseAutoMask",1u);
+    }
+    if (photography && !twinOk) dlss5::photo.continuous=false;
     if (scaleFirst) {
         if (NVSDK_NGX_FAILED(status)) {
             scaled->failed=true;
@@ -2645,6 +2663,11 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
         }
     }
 
+    if (photography) {
+        NodixPhoto::accepted=int(acceptedPasses);
+        static unsigned frames=0;
+        if ((frames++%120)==0) Trace("[Photography] %ux%u requested=%u accepted=%u twin=%d look=%d",nw,nh,passes,acceptedPasses,int(twinOk),int(applyPhoto));
+    }
     vitReady=vit && acceptedPasses==passes;
     lastVitFrame=g_inproc_real_count;
     if (NodixVit::Mode() && g_inproc_real_count%120==0) {
@@ -2863,14 +2886,15 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     else
         dlss5::g.finish_hist_valid = false;
 
+    auto* displayResult=applyPhoto ? dlss5::photo.compose(twinOk,reset) : dlss5::g.result;
     D3D12_RESOURCE_BARRIER copy_in[] = {
-        Barrier(dlss5::g.result,       D3D12_RESOURCE_STATE_UNORDERED_ACCESS,           D3D12_RESOURCE_STATE_COPY_SOURCE),
+        Barrier(displayResult,       D3D12_RESOURCE_STATE_UNORDERED_ACCESS,           D3D12_RESOURCE_STATE_COPY_SOURCE),
         Barrier(pipe.picture.gpu_tex,  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
     };
     lfCore.cmd->ResourceBarrier(_countof(copy_in), copy_in);
-    lfCore.cmd->CopyResource(pipe.picture.gpu_tex, dlss5::g.result);
+    lfCore.cmd->CopyResource(pipe.picture.gpu_tex, displayResult);
     D3D12_RESOURCE_BARRIER copy_out[] = {
-        Barrier(dlss5::g.result,       D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        Barrier(displayResult,       D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         Barrier(pipe.picture.gpu_tex,  D3D12_RESOURCE_STATE_COPY_DEST,   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
     };
     lfCore.cmd->ResourceBarrier(_countof(copy_out), copy_out);
@@ -2882,6 +2906,10 @@ static bool Dlss5Run(Pipeline &pipe, bool reset, bool from_source_copy, bool wai
     if (!fence) { dlss5::editCache.valid=false; return false; }
     dlss5::g.last_fence = fence;
     if (scaled) scaled->mark=fence;
+    if (photography) {
+        NodixPhoto::lookActive=applyPhoto;
+        NodixPhoto::facesActive=twinOk;
+    }
     dlss5::nrTimer.submittedMark = fence;
     dlss5::nrTimer.pending = timedPasses;
     if (!wait_gpu) return true;

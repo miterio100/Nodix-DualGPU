@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "menu_common.h"
+#include "../framegen/supermotion/Photo/Control.h"
 #include "PresentRateMeter.h"
 #include <inputs/FG/XeFG_Inputs_Dx12.h>
 
@@ -5599,6 +5600,49 @@ static void DrawNodixDualSettings(Config* config)
 {
     if (ImGui::CollapsingHeader("NODIX Dual GPU - NR & presentation"))
     {
+        if (config->DualGpu5080.value_or_default()) {
+            ImGui::PushID("NodixProfiles");
+            ImGui::SeparatorText("Live profile   Ctrl+Alt+P");
+            const bool chosen=NodixPhoto::requested.load();
+            if (ImGui::RadioButton("Gameplay",!chosen)) NodixPhoto::requested=false;
+            ImGui::SameLine();
+            if (ImGui::RadioButton("Photography",chosen)) NodixPhoto::requested=true;
+            if (!config->DlssNrEnabled.value_or_default())
+                ImGui::TextWrapped("Enable DLSS 5 to use Photography. Keep the FG input route enabled.");
+            else if (chosen!=NodixPhoto::active.load())
+                ImGui::TextDisabled("Switch pending on the receiver");
+            if (chosen) {
+                ImGui::TextWrapped("Model A at 100%% on the receiver. FG paused. Changing passes may pause the game while NR loads. Photo controls last for this session.");
+                auto slider=[](const char* label, std::atomic<int>& item,int lo,int hi) {
+                    int n=item.load();
+                    if(ImGui::SliderInt(label,&n,lo,hi,"%d",ImGuiSliderFlags_AlwaysClamp)) item=n;
+                };
+                auto check=[](const char* label,std::atomic<bool>& item) {
+                    bool b=item.load();
+                    if(ImGui::Checkbox(label,&b)) item=b;
+                };
+                int n=NodixPhoto::passes.load()-1;
+                if (ImGui::Combo("Full-resolution passes",&n,"1\0" "2\0" "3\0" "4\0" "5\0" "6\0")) NodixPhoto::passes=n+1;
+                ImGui::Text("NR accepted %d / %d   Look %s   Face pass %s", NodixPhoto::accepted.load(),
+                    NodixPhoto::passes.load(),NodixPhoto::lookActive.load()?"on":"off",
+                    NodixPhoto::facesActive.load()?"on":"off");
+                check("Keep faces (+1 NR evaluation)",NodixPhoto::keep);
+                ImGui::BeginDisabled(!NodixPhoto::keep.load());
+                check("Show face mask",NodixPhoto::preview);
+                slider("Protected skin structure (%)",NodixPhoto::skin,0,100);
+                slider("Mask threshold (8-bit)",NodixPhoto::threshold,1,32);
+                ImGui::EndDisabled();
+                check("Auto exposure",NodixPhoto::meter);
+                slider("Exposure (1/100 EV)",NodixPhoto::exposure,-200,200);
+                slider("Look strength (%)",NodixPhoto::strength,0,150);
+                slider("Colour (%)",NodixPhoto::colour,0,150);
+                slider("Detail (%)",NodixPhoto::detail,0,150);
+                slider("Tone (%)",NodixPhoto::tone,0,150);
+                slider("Original on left (%)",NodixPhoto::split,0,100);
+            } else ImGui::TextDisabled("Gameplay uses the saved NR and FG settings.");
+            ImGui::PopID();
+        }
+        ImGui::SeparatorText("Startup settings");
         ImGui::TextWrapped("Save the INI and restart the game to apply. Enable DLSS 5 below. "
                            "The custom profile overrides launcher passes and resolution.");
         auto toggle = [](const char* label, auto& setting) {

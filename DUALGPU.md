@@ -706,3 +706,23 @@ the following [NodixDual] keys. Restart after changing them.
 Zero activations can mean a path was already fast enough or ineligible. Compare
 real intervals, presentation latency, peak memory and output quality as well as
 the stage counters. A larger history may increase memory and in-flight work.
+
+## Live Gameplay and Photography profiles
+
+In the dual GPU Super Motion menu, use Live profile or Ctrl+Alt+P. Keep DLSS 5
+and the outer FG input route enabled. Switching drains outstanding work and
+can briefly pause presentation while new NGX features are created.
+
+Gameplay starts first. The supplied INI selects model A, Transfer Overlap and
+100/70/70. UseMenu=false restores launcher pass overrides for scripted runs.
+Photography changes only the current session. It pauses internal frame generation
+and requests 1 to 6 full-resolution model A passes on the receiver, default 6.
+Keep faces adds a separate evaluation with different skin settings. Compare the
+mask preview against the scene. The mask estimates changes, not face identity.
+Check NR accepted, Look and Face pass in the menu to see what actually ran.
+Switch back to Gameplay to restore the configured path.
+
+The SDR adapter uses the Uplift meter and change-field functions with a compact
+edge-aware filter, post-composition exposure and a native split view. The slider
+shows the original pre-NR input on the left. It does not load ReShade FX, pause
+simulation, hide the HUD or reproduce the full Uplift HDR and pyramid pipeline.

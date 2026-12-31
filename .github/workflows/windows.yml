@@ -40,6 +40,13 @@ jobs:
         run: |
           $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           if (!$fxc) { throw "Windows SDK fxc missing" }
+          $photo = 'OptiScaler/framegen/supermotion/Photo'
+          foreach ($name in 'meter','compose') {
+            $source = if ($name -eq 'meter') { 'meter_cs.hlsl' } else { 'compose.hlsl' }
+            $symbol = if ($name -eq 'meter') { 'kPhotoMeter' } else { 'kPhotoCompose' }
+            & $fxc.FullName /T cs_5_0 /E main /O3 /I $photo /Fh "$photo/$name.generated.h" /Vn $symbol "$photo/$source"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           $header = Get-Content OptiScaler/framegen/supermotion/Wire4090.h -Raw
           $shader = [regex]::Match($header, '(?s)shader\[\]=R"\((.*?)\)";')
           if (!$shader.Success) { throw "Missing transport shader" }
@@ -98,6 +105,7 @@ jobs:
           if (!$dll) { throw "Missing Release DLL" }
           New-Item -ItemType Directory package | Out-Null
           Copy-Item $dll.FullName package/OptiScaler.dll
+          Copy-Item OptiScaler/framegen/supermotion/Photo/LICENSE package/GITC-Uplift-LICENSE.txt
           Copy-Item OptiScaler.ini,LICENSE,THIRD_PARTY.md,DUALGPU.md,Test-DualGPU.ps1 package/
           Get-FileHash package/OptiScaler.dll
       - uses: actions/upload-artifact@v4

@@ -1,6 +1,7 @@
 #include <pch.h>
 #include "SuperMotionSwapChain.h"
 #include "DualFrameRelay.h"
+#include "Photo/Control.h"
 #include <vit/NodixVit.h>
 void InstallPlaneSubmissionHook(ID3D12Device* device);
 #include "SuperMotionFG_Dx12.h"
@@ -3477,6 +3478,12 @@ static void SyncDlss5ForEngine(Config* cfg)
 
     Dlss5SetDll(found.c_str());
     smOpt.upscaler.store(7);
+    if (NodixPhoto::active.load()) {
+        smOpt.dlss5_model.store(0);
+        smOpt.dlss5_scale.store(100);
+        smOpt.dlss5_passes.store(std::clamp(NodixPhoto::passes.load(),1,6));
+        return;
+    }
     static const int nrModelOverride=[]() -> int {
         char v[4]{};
         if (GetEnvironmentVariableA("NODIX_NR_MODEL",v,sizeof(v))!=1) return -1;
@@ -3519,7 +3526,7 @@ void SuperMotionFG_Dx12::SyncOptionsFromConfig()
     // OptiScaler's FG switch alone (menu slider, FG hotkey, "Default = follow the game"). [SuperMotion] Enabled in
     // the ini is no longer a second switch: with both, the hotkey turned FG on while Super Motion stayed off.
     const bool enabled = cfg->IsFGEnabled();
-    smOpt.mfg.store(enabled ? 1 : 0);
+    smOpt.mfg.store(enabled && !NodixPhoto::active.load() ? 1 : 0);
 
     // Engine selection:
     // 0 = SMFG 1.3 (Fluid Motion)
@@ -3818,7 +3825,7 @@ SuperMotionSwapChain::SuperMotionSwapChain(IDXGISwapChain1* real, ID3D12Device* 
 
 SuperMotionSwapChain::~SuperMotionSwapChain()
 {
-    if (_relay) _relay->detachPlanes();
+    if (_relay) { _relay->detachPlanes(); NodixPhoto::active=false; }
     DrainAllQueues();
     ShutdownSuperMotionEngine();
     delete _relay;
@@ -4374,6 +4381,32 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     if (Flags & DXGI_PRESENT_TEST)
         return _real->Present(0, DXGI_PRESENT_TEST);
 
+    bool profileChanged=false;
+    if (_relay && _engineReady) {
+        static bool held=false;
+        const bool shortcut=GetForegroundWindow()==_hwnd && (GetAsyncKeyState(VK_CONTROL)&0x8000) &&
+                            (GetAsyncKeyState(VK_MENU)&0x8000) && (GetAsyncKeyState('P')&0x8000);
+        if (shortcut && !held) NodixPhoto::requested.store(!NodixPhoto::requested.load());
+        held=shortcut;
+        const bool next=NodixPhoto::requested.load() && Config::Instance()->DlssNrEnabled.value_or_default();
+        profileChanged=next!=NodixPhoto::active.load();
+        if (profileChanged) {
+            // Stop the asynchronous presenter before ordinary presentations
+            // start. Leave the outer FG input path and relay running.
+            if (dlss5::g.last_fence && !dlss5::AcquireNrFrame(false))
+                return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            if (next && g_fg.thread.joinable()) CloseFgResources();
+            CmdDrain();
+            dlss5::ClearPhotography();
+            dlss5::g.finish_hist_valid=false;
+            dlss5::editCache.valid=false;
+            NodixPhoto::facesActive=false;
+            NodixPhoto::lookActive=false;
+            NodixPhoto::accepted=0;
+            NodixPhoto::active=next;
+            LOG_INFO("[Photography] profile={} receiver=5080 FG={}",next?"Photography":"Gameplay",next?"paused":"configured");
+        }
+    }
     SuperMotionFG_Dx12::SyncOptionsFromConfig();
     Microsoft::WRL::ComPtr<ID3D12Resource> borrowedVelocity, borrowedDepth;
 
@@ -4736,7 +4769,7 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
     // between at exactly the moments that need them most (FIX PACING 4: "never stop generating"). Brightness
     // still decides when there is nothing from the game (FG Input = None).
     const bool cut = nativeMVs ? false : SceneCutNow(changed, MsmSelected() && LearnTurning());
-    const bool restart = cut || (g_inproc_real_count == 0) || (g_opti_frame.valid && g_opti_frame.reset);
+    const bool restart = profileChanged || cut || (g_inproc_real_count == 0) || (g_opti_frame.valid && g_opti_frame.reset);
     // The fast motion guard is for the engine's own search, which only reaches so far; the game's vectors follow
     // any speed.
     g_fg_too_fast = GuardTooFast(restart) && !nativeMVs;
@@ -4787,6 +4820,11 @@ HRESULT STDMETHODCALLTYPE SuperMotionSwapChain::Present(UINT SyncInterval, UINT 
         dualNrMotion = _relay ? _relay->nrMotion : nullptr;
         if (profileRelay) dualSample.preNr = PhaseClock();
         const bool nrOk = Dlss5Run(g_inproc_pipe, restart, false, !generating);
+        if (!nrOk && NodixPhoto::active.load()) {
+            NodixPhoto::lookActive=false;
+            NodixPhoto::facesActive=false;
+            NodixPhoto::accepted=0;
+        }
         if (profileRelay) dualSample.postNr = PhaseClock();
         dualNrMotion = nullptr;
         if (_relay && (g_inproc_real_count % 300 == 0 || (!nrOk && g_inproc_real_count % 60 == 0)))

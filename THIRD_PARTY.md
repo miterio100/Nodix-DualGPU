@@ -57,3 +57,12 @@ and tests/nr_vit_reuse_smoke.cpp are from that revision, with formatting
 and include path adjustments. NodixVit.cpp adapts the D3D12 ViT portions
 of OptiScaler/dlssnr/DlssNrNative.cpp to receiver-only evaluation scopes.
 The PTX and generated header include the copy kernel and build instructions.
+
+## GITC-Uplift
+
+The Photo directory includes meter_cs.hlsl and the color_common, change_common,
+look_common and vk_common HLSL headers from
+[ghostinthecamera/GITC-Uplift](https://github.com/ghostinthecamera/GITC-Uplift/tree/82db9512097c50057676f134e1bbc45a002764ca).
+Copyright (c) 2026 Hussain Abdullah. MIT license in
+OptiScaler/framegen/supermotion/Photo/LICENSE and GITC-Uplift-LICENSE.txt in the package.
+The NODIX D3D12 integration and composition shader adapt this work.
